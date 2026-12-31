@@ -42,6 +42,7 @@ from .connectivity import Transport
 from .ethernet import adapter_states
 from .firewall import FirewallPlan, plan_for_adapter, run_with_consent
 from .identity import load_or_create_identity, unb64, update_display_name
+from .logging_utils import TransientNetworkFilter
 from .readiness import EthernetState, PeerState, assess
 from .transport_method import TransportMethod
 if sys.platform == "win32":
@@ -969,7 +970,6 @@ class MainWindow(QMainWindow):
     def handle_radio_event(self, event: dict) -> None:
         kind = event.get("event", "")
         if "error" in kind or kind == "fatal":
-            logger.warning("Wi-Fi Direct unavailable. LAN and Ethernet remain available: %s", event.get("message", kind))
             logger.debug("Radio event: %s", event)
         else:
             logger.info("Radio event: %s", event)
@@ -1146,27 +1146,27 @@ class MainWindow(QMainWindow):
         self.devices.setItemWidget(item, widget)
 
     def prune_nearby_devices(self) -> None:
+        if self.discovery:
+            self.discovery.prune()
+            routes = [route for peer in self.lan_peers.values()
+                      for route in self.discovery.routes_for(peer.device_id)]
+            self.network.sync_lan_routes(routes)
         if self.workflow_active or self.receiving:
             return
         cutoff = time.monotonic() - 60
         self.radio_peers = {key: peer for key, peer in self.radio_peers.items() if peer["seen_at"] >= cutoff}
-        if self.discovery:
-            self.discovery.prune()
         self.refresh_nearby_devices()
 
     @Slot(object)
     def handle_discovery(self, peers: list[DiscoveredPeer]) -> None:
-        if not peers:
-            self.network.clear_lan_authorizations()
         self.lan_peers = {peer.device_id: peer for peer in peers}
+        routes = []
         for peer in peers:
             self.store.observe_peer(peer.device_id, ",".join(sorted(peer.capabilities)))
             # Discovery metadata is necessary but transfer authentication still
             # occurs through signed offers and pinned TLS.
-            routes = self.discovery.routes_for(peer.device_id) if self.discovery else [peer]
-            for route in routes:
-                self.network.authorize_route(route.host, Transport.LAN,
-                                             f"mdns:{peer.device_id}:{route.host}", ttl=240)
+            routes.extend(self.discovery.routes_for(peer.device_id) if self.discovery else [peer])
+        self.network.sync_lan_routes(routes)
         self.refresh_nearby_devices()
 
     def handle_wifi_connected(self, event: dict) -> None:
@@ -1405,6 +1405,8 @@ def main() -> None:
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
         datefmt="%H:%M:%S",
     )
+    for handler in logging.getLogger().handlers:
+        handler.addFilter(TransientNetworkFilter())
     if configured_log_level() != logging.DEBUG:
         logging.getLogger("zeroconf").setLevel(logging.WARNING)
 

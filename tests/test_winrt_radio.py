@@ -26,6 +26,10 @@ class WinRTRadioTests(unittest.IsolatedAsyncioTestCase):
     def test_no_bluetooth_packages_required(self):
         self.assertFalse(any("bluetooth" in name for name in radio_module.REQUIRED_MODULES))
 
+    def test_required_winrt_projections_cover_buffer_and_async_types(self):
+        self.assertIn("winrt.windows.storage.streams", radio_module.REQUIRED_MODULES)
+        self.assertIn("winrt.windows.foundation", radio_module.REQUIRED_MODULES)
+
     def test_startup_required_for_scanning(self):
         radio = radio_module.PythonWinRTRadio("device", 43123, Mock())
         with self.assertRaisesRegex(RuntimeError, "not ready"):

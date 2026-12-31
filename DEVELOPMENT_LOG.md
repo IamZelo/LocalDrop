@@ -23,3 +23,39 @@ The user reports subsequent E01.1 physical tests passed for bidirectional Ethern
 - Added mocked tests for readiness, rule scope, UAC cancellation, configuration failure, transport classification, GUI labels and existing transfer behavior. Privileged firewall operations and E02 two-computer acceptance were not executed during development.
 
 Remaining limits: a LocalDrop rule can coexist with a broader user-created rule; LocalDrop never edits that rule. Organization policy may prevent local rules from taking effect. A cable with no Windows IPv4 address requires assisted network setup because LocalDrop cannot coordinate safe automatic static addresses. The consented rules are associated with the current Python executable path, so an interpreter-path change requires cleanup from the previous installation. Wi-Fi Direct startup failures remain transport-specific; after re-enabling Wi-Fi, restart the app to retry the radio backend.
+
+## E02.1 — route authorization lifecycle and logging
+
+The confirmed regression path was `MainWindow.reset_workflow()` calling
+`NetworkManager.clear_links()` after a send completed or was cancelled. That
+method cleared every authorization, including the peer's mDNS LAN route. The
+next inbound Ethernet socket was rejected before TLS; the sender consequently
+reported a TLS handshake reset. A regression test reproduced this failure
+before the fix. Two additional lifecycle problems were found: network socket
+recreation emits an empty discovery snapshot that immediately cleared LAN
+authorizations, and unchanged discovered peers did not renew the 240-second
+authorization because discovery emitted no new snapshot.
+
+- Wi-Fi Direct cleanup now removes only Wi-Fi Direct authorizations. LAN
+  discovery owns LAN authorizations; transfer completion, decline, cancellation,
+  and failure leave them intact. LAN routes renew from the current discovery
+  state on every five-second UI maintenance tick, including during transfers.
+- Temporary empty discovery snapshots retain routes for 30 seconds. A peer
+  missing beyond that grace, an expired authorization, or an explicit LAN reset
+  is removed with a DEBUG reason. Discovery, local interface, session,
+  transport, and expiry transitions are logged at DEBUG. Incoming sockets
+  still require an authorized source and matching local interface when known;
+  TLS identity checks and receiver approval are unchanged.
+- Expected WinError 59 and 1231 discovery failures are summarized and rate
+  limited at INFO logging level. DEBUG retains tracebacks, while unexpected
+  networking errors remain unsuppressed. Radio failure warnings are emitted by
+  the backend once; the UI records the event at DEBUG. Routine mDNS refreshes
+  moved to DEBUG.
+- Declared `winrt-Windows.Foundation` and `winrt-Windows.Storage.Streams`
+  because the WinRT async and buffer projections require them. The latter
+  supplies `winrt.windows.storage`; no unrelated WinRT packages were added.
+
+Automated validation on the current Python 3.14.5 Windows host: 108 unittest
+tests passed; `python -m compileall -q secure_share tests` passed. Python 3.12
+is not installed on this host. No physical two-computer recheck or firewall
+change was performed in this development pass.

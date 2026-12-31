@@ -193,7 +193,8 @@ class NativeRadio:
     def start(self) -> bool:
         started = self.backend.start()
         if not started and self.implementation == "python-winrt":
-            logger.warning("Wi-Fi Direct unavailable. LAN and Ethernet remain available")
+            logger.warning("Wi-Fi Direct unavailable. LAN and Ethernet remain available: %s",
+                           self.backend.start_error or "radio backend did not start")
         return started
 
     def scan_wifi_direct(self) -> None:

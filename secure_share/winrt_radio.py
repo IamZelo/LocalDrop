@@ -60,8 +60,10 @@ REQUIRED_MODULES = (
     "winrt.runtime",
     "winrt.windows.devices.enumeration",
     "winrt.windows.devices.wifidirect",
+    "winrt.windows.foundation",
     "winrt.windows.foundation.collections",
     "winrt.windows.security.cryptography",
+    "winrt.windows.storage.streams",
 )
 
 
@@ -160,13 +162,14 @@ class PythonWinRTRadio:
 
     def start(self) -> bool:
         if not self.supported:
-            logger.warning("Python WinRT cannot start; missing modules: %s", ", ".join(missing_modules()))
+            self.start_error = f"Missing Python WinRT modules: {', '.join(missing_modules())}"
+            logger.debug("%s", self.start_error)
             return False
         try:
             self.loop = asyncio.get_event_loop()
         except RuntimeError:
             self.start_error = "The radio worker asyncio event loop has not been installed"
-            logger.exception("Python WinRT startup requires a worker asyncio event loop")
+            logger.debug("Python WinRT startup requires a worker asyncio event loop", exc_info=True)
             return False
         if self.loop.is_closed():
             self.start_error = "The Qt asyncio event loop is closed"
@@ -255,8 +258,7 @@ class PythonWinRTRadio:
 
     def _publisher_status_changed(self, _sender, args) -> None:
         status, error = _enum_name(args.status), _enum_name(args.error)
-        (logger.warning if status == "ABORTED" else logger.debug)(
-            "Wi-Fi Direct publisher status=%s error=%s", status, error)
+        logger.debug("Wi-Fi Direct publisher status=%s error=%s", status, error)
         if status.startswith("STARTED") and self.loop and hasattr(self, "publisher_ready"):
             self.loop.call_soon_threadsafe(self.publisher_ready.set)
         self.on_event({"event": "wifi_direct_status", "status": status, "error": error})

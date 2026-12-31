@@ -62,6 +62,21 @@ Run `python -m unittest discover -s tests -v` and `python -m compileall -q secur
 
 Use Python 3.12 or newer and install the same application version on both computers.
 
+E02.1 adds the Windows WinRT Foundation and Storage.Streams projections to
+`requirements.txt`. The Storage.Streams package supplies the
+`winrt.windows.storage` namespace used by Wi-Fi Direct buffers. On an existing
+Windows environment, rerun `python -m pip install -r requirements.txt` on both
+computers before starting the updated app. The declared WinRT 3.2.1 packages
+provide Windows wheels for Python 3.12 and 3.14; the second computer's Python
+3.12 installation still needs a local install check.
+
+For E02.1 two-computer validation, send several files in succession in both
+directions, then repeat after declining and cancelling an offer. Watch DEBUG
+logs for authorization creation, renewal, expiry, and removal reasons. Unplug
+and reconnect Ethernet during an active transfer and confirm the transfer
+finishes and a later transfer uses a rediscovered route. Do not change firewall
+configuration for this regression check.
+
 ### Windows
 
 ```powershell

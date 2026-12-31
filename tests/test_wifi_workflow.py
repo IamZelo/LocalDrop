@@ -16,6 +16,23 @@ class WorkflowTests(unittest.TestCase):
         with patch.dict(app.os.environ, {"LOCALDROP_LOG_LEVEL": "DEBUG"}):
             self.assertEqual(app.configured_log_level(), logging.DEBUG)
 
+    def test_transient_empty_discovery_snapshot_keeps_lan_route(self):
+        self.window.discovery = Mock()
+        self.window.lan_peers = {"peer": Mock(device_id="peer")}
+        self.window.handle_discovery([])
+        self.window.network.sync_lan_routes.assert_called_once_with([])
+        self.window.network.clear_lan_authorizations.assert_not_called()
+
+    def test_periodic_discovery_renews_lan_route_during_transfer(self):
+        self.window.discovery = Mock()
+        peer = Mock(device_id="peer")
+        route = Mock()
+        self.window.discovery.routes_for.return_value = [route]
+        self.window.lan_peers = {"peer": peer}
+        self.window.prune_nearby_devices()
+        self.window.discovery.prune.assert_called_once_with()
+        self.window.network.sync_lan_routes.assert_called_once_with([route])
+
     def setUp(self):
         self.window = object.__new__(app.MainWindow)
         w = self.window

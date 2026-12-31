@@ -228,6 +228,8 @@ class Discovery:
         if signature != self._pending_signature:
             self._pending_signature, self._pending_since = signature, current
             logger.info("Network configuration changed; waiting for addresses to settle")
+            logger.debug("Network configuration previous=%s pending=%s",
+                         self._network_signature, signature)
             self.log_interfaces()
             return False
         if current - self._pending_since < 2:
@@ -236,6 +238,7 @@ class Discovery:
             if self._stop_monitor.is_set():
                 return False
             logger.info("Recreating mDNS sockets after network configuration change")
+            logger.debug("Network configuration settled=%s", signature)
             self.browser.cancel()
             self.zc.close()
             self.generation += 1
@@ -328,7 +331,7 @@ class Discovery:
             self.refresh_registration()
             self.browser.cancel()
             self.browser = ServiceBrowser(self.zc, SERVICE_TYPE, self.listener)
-        logger.info("Restarted mDNS browse for an immediate LAN refresh")
+        logger.debug("Restarted mDNS browse for an immediate LAN refresh")
 
     def prune(self, now: float | None = None) -> None:
         cutoff = (now or time.monotonic()) - STALE_AFTER

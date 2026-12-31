@@ -14,7 +14,7 @@ import time
 import uuid
 from collections import deque
 from pathlib import Path
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable
 
 from cryptography import x509
@@ -34,6 +34,8 @@ CONNECT_ATTEMPTS = 4
 CONNECT_RETRY_DELAY = 2
 APPROVAL_TIMEOUT = 330
 STREAM_TIMEOUT = 60
+LAN_AUTH_TTL = 240
+LAN_MISSING_GRACE = 30
 DEFAULT_LISTEN_PORT = 43123
 
 
@@ -133,6 +135,7 @@ class RouteAuthorization:
     session_id: str
     expires_at: float
     local_address: str | None = None
+    missing_since: float | None = None
 
 
 class InteractionCallbacks:
@@ -319,27 +322,74 @@ class NetworkManager:
         authorization = RouteAuthorization(remote_address, transport, session_id,
                                            time.monotonic() + ttl, local_address)
         with self._link_condition:
+            previous = self._authorizations.get((remote_address, session_id))
             self._authorizations[(remote_address, session_id)] = authorization
             self._link_condition.notify_all()
-        logger.debug("Authorized %s route remote=%s session=%s ttl=%ss",
-                     transport.value, remote_address, session_id, ttl)
+        logger.debug("Authorization %s transport=%s remote=%s session=%s expires_at=%.3f",
+                     "renewed" if previous else "created", transport.value, remote_address,
+                     session_id, authorization.expires_at)
+
+    def sync_lan_routes(self, routes: list[DiscoveredPeer], now: float | None = None) -> None:
+        """Renew visible LAN routes; allow short empty mDNS snapshots to recover."""
+        current = time.monotonic() if now is None else now
+        desired = {(route.host, f"mdns:{route.device_id}:{route.host}"): route
+                   for route in routes}
+        with self._link_condition:
+            for key, route in desired.items():
+                previous = self._authorizations.get(key)
+                authorization = RouteAuthorization(route.host, Transport.LAN, key[1],
+                                                   current + LAN_AUTH_TTL, route.local_interface)
+                self._authorizations[key] = authorization
+                logger.debug("LAN authorization %s remote=%s session=%s local=%s expires_at=%.3f",
+                             "renewed" if previous else "created", route.host, key[1],
+                             route.local_interface, authorization.expires_at)
+            for key, value in list(self._authorizations.items()):
+                if value.transport != Transport.LAN or key in desired or value.missing_since is not None:
+                    continue
+                self._authorizations[key] = replace(value, missing_since=current)
+                logger.debug("LAN authorization missing remote=%s session=%s reason=discovery_snapshot_missing "
+                             "grace_until=%.3f", value.remote_address, value.session_id,
+                             current + LAN_MISSING_GRACE)
+            self._prune_authorizations_locked(current)
+            self._link_condition.notify_all()
+
+    def _prune_authorizations_locked(self, now: float) -> None:
+        for key, value in list(self._authorizations.items()):
+            reason = ("expired" if value.expires_at <= now else
+                      "discovery_missing" if value.transport == Transport.LAN
+                      and value.missing_since is not None
+                      and now - value.missing_since >= LAN_MISSING_GRACE else None)
+            if reason:
+                del self._authorizations[key]
+                logger.debug("Authorization removed transport=%s remote=%s session=%s "
+                             "reason=%s expires_at=%.3f", value.transport.value, value.remote_address,
+                             value.session_id, reason, value.expires_at)
 
     def register_link(self, local_address: str, remote_address: str) -> None:
         """Compatibility wrapper for a Wi-Fi Direct route authorization."""
         self.authorize_route(remote_address, Transport.WIFI_DIRECT, "wifi-direct", 330, local_address)
 
     def clear_links(self) -> None:
+        """End Wi-Fi Direct sessions without revoking discovered LAN routes."""
         with self._link_condition:
             self._links.clear()
-            self._authorizations.clear()
+            for key, value in list(self._authorizations.items()):
+                if value.transport == Transport.WIFI_DIRECT:
+                    del self._authorizations[key]
+                    logger.debug("Authorization removed transport=%s remote=%s session=%s "
+                                 "reason=wifi_direct_cleanup expires_at=%.3f",
+                                 value.transport.value, value.remote_address, value.session_id,
+                                 value.expires_at)
 
-    def clear_lan_authorizations(self) -> None:
-        """Discard mDNS routes after network reconfiguration without touching radio links."""
+    def clear_lan_authorizations(self, reason: str = "explicit_lan_reset") -> None:
+        """Explicit LAN teardown; never use for a temporary empty discovery list."""
         with self._link_condition:
-            self._authorizations = {
-                key: value for key, value in self._authorizations.items()
-                if value.transport != Transport.LAN
-            }
+            for key, value in list(self._authorizations.items()):
+                if value.transport == Transport.LAN:
+                    del self._authorizations[key]
+                    logger.debug("Authorization removed transport=%s remote=%s session=%s "
+                                 "reason=%s expires_at=%.3f", value.transport.value,
+                                 value.remote_address, value.session_id, reason, value.expires_at)
 
     def _accept_loop(self) -> None:
         while self.running:
@@ -357,10 +407,10 @@ class NetworkManager:
             # A queued Qt endpoint notification may arrive just after TCP accept.
             def matching_authorization() -> RouteAuthorization | None:
                 now = time.monotonic()
-                self._authorizations = {key: value for key, value in self._authorizations.items()
-                                        if value.expires_at > now}
+                self._prune_authorizations_locked(now)
                 return next((value for value in self._authorizations.values()
-                             if value.remote_address == address[0]), None)
+                             if value.remote_address == address[0]
+                             and value.local_address in (None, endpoint[0])), None)
             allowed = self._link_condition.wait_for(
                 lambda: matching_authorization() is not None or not self.running,
                 2,
