@@ -5,12 +5,13 @@ import logging
 import socket
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable
 
 from zeroconf import IPVersion, ServiceBrowser, ServiceInfo, ServiceListener, Zeroconf
 
 from .connectivity import Transport
+from .ethernet import EthernetAddress, ethernet_addresses, matching_ethernet
 from .identity import unb64
 from .protocol import SERVICE_TYPE
 
@@ -56,6 +57,8 @@ def _ipv4_addresses() -> list[bytes]:
             add(result[4][0])
     except OSError:
         pass
+    for interface in ethernet_addresses():
+        add(interface.address)
     if not addresses:
         addresses.append("127.0.0.1")
     return [socket.inet_aton(address) for address in addresses]
@@ -74,6 +77,7 @@ class DiscoveredPeer:
     local_interface: str | None = None
     fresh_at: float = 0.0
     capabilities: frozenset[str] = LAN_CAPABILITY
+    interface_index: int | None = None
 
     @property
     def supports_wifi_direct(self) -> bool:
@@ -105,16 +109,24 @@ def peers_from_service(info: ServiceInfo, own_device_id: str, now: float | None 
     return result
 
 
-def _route_score(peer: DiscoveredPeer, local_addresses: list[str]) -> tuple[int, int, float]:
+def _route_score(peer: DiscoveredPeer, local_addresses: list[str]) -> tuple[int, int, int, float]:
     remote = ipaddress.IPv4Address(peer.host)
     prefix_match = 0
     for address in local_addresses:
         local = ipaddress.IPv4Address(address)
         difference = int(local) ^ int(remote)
         prefix_match = max(prefix_match, 32 if difference == 0 else 32 - difference.bit_length())
-    # A routable private address on the closest apparent subnet is preferred
-    # over APIPA/link-local and unrelated virtual adapter addresses.
-    return (0 if remote.is_link_local else 1, prefix_match, peer.fresh_at)
+    # Prefer a matching Ethernet route; otherwise retain the existing LAN
+    # preference for private addresses over APIPA/link-local addresses.
+    return (1 if peer.interface_index is not None else 0,
+            0 if remote.is_link_local else 1, prefix_match, peer.fresh_at)
+
+
+def _ethernet_route(peer: DiscoveredPeer, interfaces: list[EthernetAddress]) -> DiscoveredPeer:
+    match = matching_ethernet(peer.host, interfaces)
+    if match is None:
+        return peer
+    return replace(peer, local_interface=match.address, interface_index=match.interface_index)
 
 
 class _Listener(ServiceListener):
@@ -181,8 +193,10 @@ class Discovery:
     def _snapshot(self) -> list[DiscoveredPeer]:
         latest: dict[str, DiscoveredPeer] = {}
         local_addresses = [socket.inet_ntoa(value) for value in _ipv4_addresses()]
+        interfaces = ethernet_addresses()
         for services in self.peers.values():
             for peer in services.values():
+                peer = _ethernet_route(peer, interfaces)
                 if (peer.device_id not in latest
                         or _route_score(peer, local_addresses) > _route_score(latest[peer.device_id], local_addresses)):
                     latest[peer.device_id] = peer
@@ -190,7 +204,9 @@ class Discovery:
 
     def routes_for(self, device_id: str) -> list[DiscoveredPeer]:
         with self.lock:
-            return [peer for services in self.peers.values() for peer in services.values()
+            interfaces = ethernet_addresses()
+            return [_ethernet_route(peer, interfaces)
+                    for services in self.peers.values() for peer in services.values()
                     if peer.device_id == device_id]
 
     def _update_service(self, name: str, peers: list[DiscoveredPeer]) -> None:

@@ -752,6 +752,8 @@ class MainWindow(QMainWindow):
                            for route in [peer, *(item for item in observed if item.host != peer.host)]}
             ranked = self.store.rank_endpoints(peer.device_id, list(by_endpoint))
             routes = [by_endpoint[endpoint] for endpoint in ranked]
+            # Prefer a discovered Ethernet route, even when Wi-Fi is online.
+            routes.sort(key=lambda route: getattr(route, "interface_index", None) is None)
             self.selected_endpoint = {"device_id": peer.device_id, "name": peer.display_name,
                                       "public_key": peer.public_key, "route": "lan",
                                       "supports_wifi_direct": peer.supports_wifi_direct,
@@ -759,7 +761,7 @@ class MainWindow(QMainWindow):
             self.set_busy(True)
             self.progress.setRange(0, 0)
             self.status.setText(f"Same network: connecting to {peer.display_name}...")
-            self._send_lan_route(peer)
+            self._send_lan_route(routes[0])
             return
         peer = self.radio_peers.get(radio_id)
         if not peer:

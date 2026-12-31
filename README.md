@@ -2,6 +2,20 @@
 
 A local file-sharing application for Windows 11, macOS, and Linux. It discovers peers on the existing LAN immediately. Windows can fall back to in-process Python WinRT Wi-Fi Direct for another Windows peer; macOS and Linux are strictly LAN-only. Bluetooth is not used. There is no internet relay, cloud service, or account server.
 
+## E01: direct Ethernet proof of concept
+
+The existing LAN transfer listener and TLS protocol already work over a reachable Ethernet IPv4 address. On Windows, LocalDrop now detects active Ethernet adapters, advertises their IPv4 addresses (including `169.254.x.x`), and prefers a matching Ethernet route. The outgoing socket binds to that address and interface index even if Wi-Fi remains connected. This stage assumes both computers already have valid IPv4 connectivity; it does not configure addresses.
+
+Manual check with two Windows computers:
+
+1. Connect them with an Ethernet cable. Keep Wi-Fi on if you want to test route selection. Use `Get-NetAdapter` and `Get-NetIPAddress -AddressFamily IPv4` in PowerShell on both PCs to identify the Ethernet adapter and its address. If Windows does not assign usable addresses, configure addresses on the same subnet manually for E01, such as `192.168.50.1/24` and `192.168.50.2/24`.
+2. Confirm each PC can reach the other's Ethernet address with `ping <other-Ethernet-IP>`. Allow the app's inbound traffic on the Ethernet network profile in Windows Firewall, including mDNS (UDP 5353) and its logged TCP listening port. Keep the firewall enabled.
+3. Install dependencies and run `python main.py` on the receiving PC. Run `python -m secure_share.ethernet_debug` on the sender to list detected Ethernet addresses, discovered peer IDs, and available routes. If the peer is not listed, check the addresses and firewall, then retry.
+4. Run `python -m secure_share.ethernet_debug --peer <receiver-device-ID> --send <path-to-file>` on the sender. Accept the offer in the receiver app. You can also send from the normal app by staging the file and selecting the discovered peer.
+5. Check the sender log for `Sending ... via local=... interface_index=...` and `TCP connected local=...`. The local address must match the sender's Ethernet address. Compare `Get-FileHash -Algorithm SHA256 <original-file>` with `Get-FileHash -Algorithm SHA256 <received-file>` on the two PCs. Repeat with Wi-Fi connected to confirm the Ethernet route remains selected, then try an existing wireless transfer.
+
+The debug sender uses the existing discovery, identity, TLS transfer, and receiver approval code. It does not provide an incoming approval prompt; run the normal app on the receiver. A physical Windows-to-Windows result is still required to confirm mDNS discovery and socket routing on real adapters.
+
 ## Setup on both computers
 
 Use Python 3.12 or newer and install the same application version on both computers.
@@ -72,4 +86,4 @@ Hardware acceptance checklist:
 
 Transfers use TLS 1.3 with the discovered public key pinned to the server certificate, and signed file offers. Previously trusted key changes and blocked devices are rejected. First-contact discovery is not independently authenticated: accepting a familiar hostname alone does not establish the owner's identity against an active attacker. This retains trust-on-first-use without an additional code prompt.
 
-Incomplete files use a `.part` suffix and are removed on transfer failure. Device identities and history stay local; an OS-keychain fallback warning appears if secrets must be stored using local file permissions. No Bluetooth pairing, Bluetooth packages, legacy radio helper, or mDNS discovery is used by the application.
+Incomplete files use a `.part` suffix and are removed on transfer failure. Device identities and history stay local; an OS-keychain fallback warning appears if secrets must be stored using local file permissions. No Bluetooth pairing, Bluetooth packages, or legacy radio helper is used by the application.

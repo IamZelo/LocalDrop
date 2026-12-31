@@ -6,6 +6,8 @@ import logging
 import os
 import socket
 import ssl
+import struct
+import sys
 import tempfile
 import threading
 import time
@@ -240,17 +242,27 @@ class NetworkManager:
         raw = socket.socket(socket.AF_INET6 if ":" in peer.host else socket.AF_INET, socket.SOCK_STREAM)
         wrapped = None
         phase = "tcp_connect"
+        interface_index = getattr(peer, "interface_index", None)
         try:
             if cancel_event:
                 self._check_cancelled(cancel_event, phase)
                 self._set_transfer_socket("send", raw)
             raw.settimeout(timeout)
+            if interface_index is not None and sys.platform == "win32":
+                # IP_UNICAST_IF takes the Windows interface index in network byte order.
+                raw.setsockopt(socket.IPPROTO_IP, 31, struct.pack("!I", interface_index))
             if local_address:
                 raw.bind((local_address, 0))
-            logger.info("TCP connecting local=%s remote=%s:%d timeout=%ss", local_address, peer.host, peer.port, timeout)
+            logger.info("TCP connecting local=%s interface_index=%s remote=%s:%d timeout=%ss",
+                        local_address, interface_index, peer.host, peer.port, timeout)
             raw.connect((peer.host, peer.port))
+            actual_local = raw.getsockname()[0]
+            logger.info("TCP connected local=%s remote=%s:%d interface_index=%s",
+                        actual_local, peer.host, peer.port, interface_index)
+            if local_address and actual_local != local_address:
+                raise NetworkError(f"Selected local address {local_address}, but socket used {actual_local}")
             phase = "tls_handshake"
-            self.callbacks.status("Wi-Fi connected. Establishing the encrypted file connection...")
+            self.callbacks.status("Connected. Establishing the encrypted file connection...")
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
             context.minimum_version = ssl.TLSVersion.TLSv1_3
             context.check_hostname = False

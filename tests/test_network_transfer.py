@@ -5,7 +5,7 @@ import unittest
 import hashlib
 import uuid
 from pathlib import Path
-from unittest.mock import ANY, Mock, patch
+from unittest.mock import ANY, Mock, call, patch
 from radio_test_support import Peer, load
 
 network = load("network")
@@ -85,6 +85,23 @@ class NetworkTransferTests(unittest.TestCase):
                 self.manager._connect(self.peer, "key", local_address="192.168.137.2")
         raw.bind.assert_called_once_with(("192.168.137.2", 0))
         raw.close.assert_called_once()
+
+    def test_ethernet_connect_sets_windows_interface_before_tcp(self):
+        del self.manager._connect
+        self.peer.interface_index = 12
+        self.peer.host = "169.254.10.3"
+        raw = Mock()
+        raw.connect.side_effect = TimeoutError("timed out")
+        with patch.object(network.socket, "socket", return_value=raw), patch.object(
+            network.sys, "platform", "win32"
+        ):
+            with self.assertRaises(network.NetworkError):
+                self.manager._connect(self.peer, "key", local_address="169.254.10.2")
+        raw.setsockopt.assert_called_once_with(network.socket.IPPROTO_IP, 31, b"\x00\x00\x00\x0c")
+        raw.bind.assert_called_once_with(("169.254.10.2", 0))
+        self.assertLess(raw.mock_calls.index(call.setsockopt(network.socket.IPPROTO_IP, 31,
+                                                            b"\x00\x00\x00\x0c")),
+                        raw.mock_calls.index(call.connect((self.peer.host, self.peer.port))))
 
     def test_incoming_route_reports_transport(self):
         manager = object.__new__(network.NetworkManager)

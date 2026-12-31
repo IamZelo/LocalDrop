@@ -107,6 +107,28 @@ class WorkflowTests(unittest.TestCase):
         self.window.network.send_files.assert_not_called()
         self.window.status.setText.assert_called_with("Drop or add files before selecting a device.")
 
+    def test_lan_click_prefers_ethernet_route_with_wifi_connected(self):
+        wifi = app.DiscoveredPeer("peer", "192.168.1.20", 45000, "peer", "Laptop", "key")
+        wifi.supports_wifi_direct = False
+        cable = app.DiscoveredPeer("peer", "169.254.10.3", 45000, "peer", "Laptop", "key")
+        cable.local_interface = "169.254.10.2"
+        cable.interface_index = 12
+        self.window.lan_peers = {"peer": wifi}
+        self.window.discovery = Mock()
+        self.window.discovery.routes_for.return_value = [wifi, cable]
+        self.window.store.rank_endpoints.side_effect = lambda _id, endpoints: endpoints
+        self.window.workflow_active = False
+        self.window.set_transfer_transport = Mock()
+        self.window.set_busy = Mock()
+        item = Mock()
+        item.data.return_value = "lan:peer"
+
+        self.window.device_clicked(item)
+
+        self.window.network.send_files.assert_called_once_with(
+            cable, ["file"], expected_public_key="key", local_address="169.254.10.2"
+        )
+
     def test_offline_trusted_device_can_be_revoked(self):
         item = Mock()
         item.data.side_effect = lambda role: {
