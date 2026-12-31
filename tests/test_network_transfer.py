@@ -3,6 +3,7 @@ import threading
 import time
 import unittest
 import hashlib
+import base64
 import uuid
 from pathlib import Path
 from unittest.mock import ANY, Mock, call, patch
@@ -25,6 +26,15 @@ class DeferredThread:
         pass
 
 class NetworkTransferTests(unittest.TestCase):
+    def test_stable_listener_port_can_be_configured(self):
+        with patch.dict(network.os.environ, {}, clear=True):
+            self.assertEqual(network.listener_port(), 43123)
+        with patch.dict(network.os.environ, {"LOCALDROP_LISTEN_PORT": "43124"}):
+            self.assertEqual(network.listener_port(), 43124)
+        with patch.dict(network.os.environ, {"LOCALDROP_LISTEN_PORT": "0"}):
+            with self.assertRaises(ValueError):
+                network.listener_port()
+
     def setUp(self):
         self.manager = object.__new__(network.NetworkManager)
         m = self.manager
@@ -121,6 +131,45 @@ class NetworkTransferTests(unittest.TestCase):
                                                             b"\x00\x00\x00\x0c")),
                         raw.mock_calls.index(call.connect((self.peer.host, self.peer.port))))
 
+    def test_outgoing_transport_is_reported_only_after_tls_identity_check(self):
+        del self.manager._connect
+        self.peer.transport = network.Transport.LAN
+        self.peer.interface_index = 3
+        self.peer.host = "169.254.37.44"
+        raw = Mock()
+        raw.getsockname.return_value = ("169.254.52.43", 50000)
+        wrapped = Mock()
+        context = Mock()
+        context.wrap_socket.return_value = wrapped
+        key = b"k" * 32
+        certificate = Mock()
+        certificate.public_key.return_value.public_bytes.return_value = key
+        expected = base64.urlsafe_b64encode(key).decode().rstrip("=")
+        with patch.object(network.socket, "socket", return_value=raw), patch.object(
+            network.ssl, "SSLContext", return_value=context
+        ), patch.object(network.x509, "load_der_x509_certificate", return_value=certificate), patch.object(
+            network, "classify_transport", return_value=network.TransportMethod.ETHERNET
+        ), patch.object(network.sys, "platform", "win32"):
+            self.assertIs(self.manager._connect(self.peer, expected, local_address="169.254.52.43"), wrapped)
+        self.manager.callbacks.route_started.assert_called_once_with(network.TransportMethod.ETHERNET)
+
+    def test_identity_mismatch_never_reports_a_confirmed_transport(self):
+        del self.manager._connect
+        self.peer.transport = network.Transport.LAN
+        raw = Mock()
+        raw.getsockname.return_value = ("169.254.52.43", 50000)
+        context = Mock()
+        context.wrap_socket.return_value = Mock()
+        certificate = Mock()
+        certificate.public_key.return_value.public_bytes.return_value = b"wrong" * 7
+        expected = base64.urlsafe_b64encode(b"k" * 32).decode().rstrip("=")
+        with patch.object(network.socket, "socket", return_value=raw), patch.object(
+            network.ssl, "SSLContext", return_value=context
+        ), patch.object(network.x509, "load_der_x509_certificate", return_value=certificate):
+            with self.assertRaises(network.NetworkError):
+                self.manager._connect(self.peer, expected)
+        self.manager.callbacks.route_started.assert_not_called()
+
     def test_incoming_route_reports_transport(self):
         manager = object.__new__(network.NetworkManager)
         manager.running = True
@@ -145,7 +194,7 @@ class NetworkTransferTests(unittest.TestCase):
         raw.getsockname.return_value = ("192.168.1.2", 63151)
         with patch.object(network, "recv_frame", return_value=("json", {"type": "offer"})):
             manager._handle_client(raw, ("192.168.1.4", 52000))
-        manager.callbacks.route_started.assert_called_once_with(network.Transport.LAN)
+        manager.callbacks.route_started.assert_called_once_with(network.TransportMethod.UNKNOWN_LAN)
 
     def test_progress_tracker_reports_speed_eta_and_file_completion(self):
         updates = []

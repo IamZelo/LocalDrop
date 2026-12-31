@@ -25,6 +25,7 @@ from .connectivity import TransferPhase, TransferResult, Transport
 from .identity import Identity, export_private_key_pem, unb64, verify
 from .protocol import CHUNK_SIZE, canonical, recv_frame, send_chunk, send_control, unique_destination, validate_manifest
 from .storage import LocalStore
+from .transport_method import TransportMethod, classify_transport
 
 
 logger = logging.getLogger("secure_share.network")
@@ -33,6 +34,15 @@ CONNECT_ATTEMPTS = 4
 CONNECT_RETRY_DELAY = 2
 APPROVAL_TIMEOUT = 330
 STREAM_TIMEOUT = 60
+DEFAULT_LISTEN_PORT = 43123
+
+
+def listener_port() -> int:
+    """A stable port keeps consented firewall rules valid across restarts."""
+    value = int(os.environ.get("LOCALDROP_LISTEN_PORT", str(DEFAULT_LISTEN_PORT)))
+    if not 1024 <= value <= 65535:
+        raise ValueError("LOCALDROP_LISTEN_PORT must be between 1024 and 65535")
+    return value
 
 
 @dataclass(frozen=True)
@@ -131,7 +141,7 @@ class InteractionCallbacks:
                  transfer_finished: Callable[[bool], None],
                  receive_finished: Callable[[ReceiveCompletion | None], None] = lambda _result: None,
                  result_finished: Callable[[TransferResult], None] | None = None,
-                 route_started: Callable[[Transport], None] | None = None,
+                 route_started: Callable[[TransportMethod], None] | None = None,
                  trust_changed: Callable[[], None] | None = None,
                  receive_started: Callable[[], None] | None = None):
         self.accept_transfer = accept_transfer
@@ -172,8 +182,17 @@ class NetworkManager:
         self._receive_socket = None
         self._server_context = self._make_server_context()
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.listener.bind(("0.0.0.0", 0))
+        if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        elif sys.platform != "win32":
+            self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        requested_port = listener_port() if sys.platform == "win32" else 0
+        try:
+            self.listener.bind(("0.0.0.0", requested_port))
+        except OSError as exc:
+            self.listener.close()
+            raise RuntimeError(f"LocalDrop TCP port {requested_port} is unavailable; close another instance "
+                               "or set LOCALDROP_LISTEN_PORT before starting") from exc
         self.listener.listen(16)
         self.listener.settimeout(1)
         self.port = self.listener.getsockname()[1]
@@ -253,11 +272,11 @@ class NetworkManager:
                 raw.setsockopt(socket.IPPROTO_IP, 31, struct.pack("!I", interface_index))
             if local_address:
                 raw.bind((local_address, 0))
-            logger.info("TCP connecting local=%s interface_index=%s remote=%s:%d timeout=%ss",
+            logger.debug("TCP connecting local=%s interface_index=%s remote=%s:%d timeout=%ss",
                         local_address, interface_index, peer.host, peer.port, timeout)
             raw.connect((peer.host, peer.port))
             actual_local = raw.getsockname()[0]
-            logger.info("TCP connected local=%s remote=%s:%d interface_index=%s",
+            logger.debug("TCP connected local=%s remote=%s:%d interface_index=%s",
                         actual_local, peer.host, peer.port, interface_index)
             if local_address and actual_local != local_address:
                 raise NetworkError(f"Selected local address {local_address}, but socket used {actual_local}")
@@ -275,10 +294,17 @@ class NetworkManager:
             raw_key = cert.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
             if expected_public_key and raw_key != unb64(expected_public_key):
                 raise NetworkError("The remote device identity changed; transfer stopped")
+            method = classify_transport(peer.transport, actual_local, interface_index)
+            self._send_method = method
+            logger.info("Established %s transfer connection remote=%s:%d", method.value, peer.host, peer.port)
+            if self.callbacks.route_started:
+                self.callbacks.route_started(method)
             logger.info("TLS established remote=%s:%d", peer.host, peer.port)
             return wrapped
         except Exception as exc:
-            logger.exception("Connection failed phase=%s remote=%s:%d local=%s", phase, peer.host, peer.port, local_address)
+            logger.warning("Connection failed phase=%s remote=%s:%d local=%s: %s",
+                           phase, peer.host, peer.port, local_address, exc)
+            logger.debug("Connection failure details", exc_info=True)
             (wrapped or raw).close()
             if cancel_event and cancel_event.is_set():
                 raise TransferCancelled(phase) from exc
@@ -360,19 +386,23 @@ class NetworkManager:
             self._receive_socket = raw
         completion = None
         try:
-            if self.callbacks.route_started and authorization:
-                self.callbacks.route_started(authorization.transport)
             raw.settimeout(CONNECT_TIMEOUT)
             logger.info("Incoming TCP connection from %s", address)
             sock = self._server_context.wrap_socket(raw, server_side=True)
             self._set_transfer_socket("receive", sock)
             self._check_cancelled(cancel_event, "tls_handshake")
+            route_transport = (authorization.transport if authorization.local_address in (None, endpoint[0])
+                               else Transport.LAN)
+            method = classify_transport(route_transport, endpoint[0])
+            logger.info("Accepted %s transfer connection from %s", method.value, address[0])
+            if self.callbacks.route_started:
+                self.callbacks.route_started(method)
             sock.settimeout(APPROVAL_TIMEOUT)
             kind, first = recv_frame(sock)
             if kind != "json":
                 raise NetworkError("Expected a control message")
             if first.get("type") == "offer":
-                completion = self._receive_files(sock, first, cancel_event)
+                completion = self._receive_files(sock, first, cancel_event, method)
             else:
                 raise NetworkError("Unknown request")
         except TransferCancelled:
@@ -383,7 +413,8 @@ class NetworkManager:
                 logger.info("Incoming transfer canceled remote=%s", address)
                 self.callbacks.status("Transfer canceled.")
             else:
-                logger.exception("Incoming transfer failed remote=%s", address)
+                logger.warning("Incoming transfer failed remote=%s: %s", address, exc)
+                logger.debug("Incoming transfer failure details", exc_info=True)
                 self.callbacks.status(f"Incoming connection failed: {exc}")
         finally:
             self._clear_transfer_state("receive", cancel_event)
@@ -406,6 +437,7 @@ class NetworkManager:
         with self._transfer_state_lock:
             self._send_cancel_event = cancel_event
             self._send_socket = None
+            self._send_method = None
         def work():
             transfer_id = uuid.uuid4().hex
             route_started = time.monotonic()
@@ -512,7 +544,9 @@ class NetworkManager:
                 self._check_cancelled(cancel_event, "receiver_verification")
                 if result.get("status") != "complete":
                     raise NetworkError(result.get("reason", "Receiver could not verify the files"))
-                self.store.record_transfer(transfer_id, peer.device_id, "sent", {"files": files}, "complete")
+                self.store.record_transfer(transfer_id, peer.device_id, "sent",
+                                           {"files": files, "transport": getattr(getattr(self, "_send_method", None), "value", None)},
+                                           "complete")
                 recipient_name = trusted["name"] if trusted else peer.display_name
                 self.callbacks.status(f"Sent {len(files)} file(s) to {recipient_name}")
                 succeeded = True
@@ -523,7 +557,9 @@ class NetworkManager:
                     logger.info("Transfer %s canceled phase=%s", transfer_id, phase)
                     self.callbacks.status("Transfer canceled.")
                 else:
-                    logger.exception("Transfer %s failed phase=%s remote=%s:%d", transfer_id, phase, peer.host, peer.port)
+                    logger.warning("Transfer %s failed phase=%s remote=%s:%d: %s",
+                                   transfer_id, phase, peer.host, peer.port, exc)
+                    logger.debug("Transfer failure details", exc_info=True)
                     self.callbacks.status(f"Transfer failed during {phase}: {exc}")
             finally:
                 try:
@@ -551,7 +587,8 @@ class NetworkManager:
         threading.Thread(target=work, daemon=True).start()
 
     def _receive_files(self, sock, offer: dict,
-                       cancel_event: threading.Event | None = None) -> ReceiveCompletion | None:
+                       cancel_event: threading.Event | None = None,
+                       method: TransportMethod = TransportMethod.UNKNOWN_LAN) -> ReceiveCompletion | None:
         cancel_event = cancel_event or threading.Event()
         self._check_cancelled(cancel_event, "offer")
         signature = offer.pop("signature", "")
@@ -665,7 +702,8 @@ class NetworkManager:
         if end.get("type") != "transfer_end":
             raise NetworkError("Missing transfer terminator")
         send_control(sock, {"type": "result", "status": "complete"})
-        self.store.record_transfer(offer["transfer_id"], sender["device_id"], "received", {"files": offer["files"]}, "complete")
+        self.store.record_transfer(offer["transfer_id"], sender["device_id"], "received",
+                                   {"files": offer["files"], "transport": method.value}, "complete")
         self.callbacks.status(f"Received {len(completed)} file(s) from {sender_name}")
         return ReceiveCompletion(sender_name, len(completed), total, str(destination_dir))
 

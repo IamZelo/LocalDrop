@@ -160,7 +160,7 @@ class PythonWinRTRadio:
 
     def start(self) -> bool:
         if not self.supported:
-            logger.error("Python WinRT cannot start; missing modules: %s", ", ".join(missing_modules()))
+            logger.warning("Python WinRT cannot start; missing modules: %s", ", ".join(missing_modules()))
             return False
         try:
             self.loop = asyncio.get_event_loop()
@@ -179,7 +179,8 @@ class PythonWinRTRadio:
         try:
             await self._main()
         except Exception as exc:
-            logger.exception("Python WinRT radio task crashed")
+            logger.warning("Wi-Fi Direct unavailable. LAN and Ethernet remain available: %s", exc)
+            logger.debug("Python WinRT radio task failure", exc_info=True)
             self.start_error = str(exc)
             event = _exception_event("fatal", exc)
             event["message"] = f"Python WinRT radio failed: {event['message']}"
@@ -254,7 +255,8 @@ class PythonWinRTRadio:
 
     def _publisher_status_changed(self, _sender, args) -> None:
         status, error = _enum_name(args.status), _enum_name(args.error)
-        logger.info("Wi-Fi Direct publisher status=%s error=%s", status, error)
+        (logger.warning if status == "ABORTED" else logger.debug)(
+            "Wi-Fi Direct publisher status=%s error=%s", status, error)
         if status.startswith("STARTED") and self.loop and hasattr(self, "publisher_ready"):
             self.loop.call_soon_threadsafe(self.publisher_ready.set)
         self.on_event({"event": "wifi_direct_status", "status": status, "error": error})
@@ -435,7 +437,8 @@ class PythonWinRTRadio:
                     found += 1
             self.on_event({"event": "wifi_direct_scan_complete", "count": found})
         except Exception as exc:
-            logger.exception("Wi-Fi Direct scan failed")
+            logger.warning("Wi-Fi Direct scan failed: %s", exc)
+            logger.debug("Wi-Fi Direct scan failure", exc_info=True)
             self.on_event(_exception_event("wifi_direct_scan_error", exc))
         finally:
             self._scanning = False
@@ -715,14 +718,14 @@ class PythonWinRTRadio:
         except asyncio.CancelledError:
             logger.info("Radio command was cancelled event=%s attempt=%s", error_event, attempt_id)
         except Exception as exc:
-            logger.exception(
+            logger.warning(
                 "Radio command failed event=%s attempt=%s phase=%s status=%s type=%s hresult=%r",
                 error_event, attempt_id, getattr(exc, "phase", "unknown"), getattr(exc, "status", None),
                 type(exc).__name__, getattr(exc, "hresult", getattr(exc, "winerror", None)),
-                exc_info=exc,
             )
+            logger.debug("Radio command failure details", exc_info=True)
             event = _exception_event(error_event, exc, attempt_id)
-            logger.error("Structured radio failure: %s", event)
+            logger.debug("Structured radio failure: %s", event)
             self.on_event(event)
 
     def _stop_radios(self) -> None:

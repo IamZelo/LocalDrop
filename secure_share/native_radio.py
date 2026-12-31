@@ -18,7 +18,7 @@ class UnavailableRadio:
         return False
 
     def start(self) -> bool:
-        logger.error("Radio backend unavailable: %s", self.reason)
+        logger.warning("Radio backend unavailable: %s", self.reason)
         return False
 
     def scan_wifi_direct(self) -> None:
@@ -88,7 +88,8 @@ class ThreadedWinRTRadio:
             logger.info("WinRT radio worker started on %s", threading.current_thread().name)
             loop.run_forever()
         except Exception as exc:
-            logger.exception("WinRT radio worker failed")
+            logger.warning("Wi-Fi Direct worker unavailable: %s", exc)
+            logger.debug("WinRT radio worker failure", exc_info=True)
             self.on_event({"event": "error", "message": f"Python WinRT radio failed: {exc}"})
         finally:
             if self.backend is not None:
@@ -113,7 +114,8 @@ class ThreadedWinRTRadio:
             try:
                 getattr(self.backend, method)(*args)
             except Exception as exc:
-                logger.exception("WinRT radio command failed: %s", method)
+                logger.warning("WinRT radio command failed: %s: %s", method, exc)
+                logger.debug("WinRT radio command failure details", exc_info=True)
                 self.on_event({"event": "wifi_direct_error", "message": str(exc)})
 
         loop.call_soon_threadsafe(invoke)
@@ -168,7 +170,7 @@ class NativeRadio:
                     f"Python WinRT packages are incomplete: {', '.join(missing)}. "
                     "Run: python -m pip install -r requirements.txt"
                 )
-                logger.error(reason)
+                logger.warning(reason)
                 self.backend = UnavailableRadio(reason)
                 return
             self.backend = ThreadedWinRTRadio(
@@ -178,7 +180,8 @@ class NativeRadio:
             self.implementation = "python-winrt"
             logger.info("Selected radio backend: Python WinRT (single backend; no helper fallback)")
         except Exception as exc:
-            logger.exception("Could not inspect or load Python WinRT")
+            logger.warning("Could not inspect or load Python WinRT: %s", exc)
+            logger.debug("Python WinRT load failure", exc_info=True)
             reason = f"Could not load Python WinRT: {exc}"
             on_event({"event": "error", "message": reason})
             self.backend = UnavailableRadio(reason)
@@ -190,7 +193,7 @@ class NativeRadio:
     def start(self) -> bool:
         started = self.backend.start()
         if not started and self.implementation == "python-winrt":
-            logger.error("Python WinRT startup failed; no alternate backend is configured")
+            logger.warning("Wi-Fi Direct unavailable. LAN and Ethernet remain available")
         return started
 
     def scan_wifi_direct(self) -> None:

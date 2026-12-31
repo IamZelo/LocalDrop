@@ -205,7 +205,7 @@ class Discovery:
         for state in adapter_states():
             if not state.physical and not state.addresses:
                 continue
-            logger.info("Interface %s index=%d type=%d %s connected=%s IPv4=%s",
+            logger.debug("Interface %s index=%d type=%d %s connected=%s IPv4=%s",
                         state.name, state.interface_index, state.interface_type,
                         "physical" if state.physical else "virtual", state.connected, state.addresses)
             if state.physical and state.connected and state.interface_type == 6 and not state.addresses:
@@ -289,16 +289,22 @@ class Discovery:
         with self.lock:
             if generation is not None and generation != self.generation:
                 return
+            previous = self.peers.get(name, {})
             self.peers[name] = {peer.host: peer for peer in peers}
             snapshot = self._snapshot()
+        if not previous or set(previous) != {peer.host for peer in peers}:
+            logger.info("Discovered peer %s endpoints=%s", peers[0].display_name,
+                        [peer.host for peer in peers])
         self.on_change(snapshot)
 
     def _remove(self, name: str, generation: int | None = None) -> None:
         with self.lock:
             if generation is not None and generation != self.generation:
                 return
-            self.peers.pop(name, None)
+            removed = self.peers.pop(name, None)
             snapshot = self._snapshot()
+        if removed:
+            logger.info("Peer advertisement removed: %s", name)
         self.on_change(snapshot)
 
     def refresh_registration(self) -> None:

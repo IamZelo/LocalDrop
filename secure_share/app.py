@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sys
 import threading
 import time
@@ -38,7 +39,11 @@ try:  # lightweight test boundaries may expose only the peer record
 except ImportError:  # pragma: no cover - used by isolated UI tests
     Discovery = None  # type: ignore[misc,assignment]
 from .connectivity import Transport
+from .ethernet import adapter_states
+from .firewall import FirewallPlan, plan_for_adapter, run_with_consent
 from .identity import load_or_create_identity, unb64, update_display_name
+from .readiness import EthernetState, PeerState, assess
+from .transport_method import TransportMethod
 if sys.platform == "win32":
     from .native_radio import NativeRadio
 from .network import InteractionCallbacks, NetworkManager, TransferApproval
@@ -49,6 +54,10 @@ DEVICE_DATA_ROLE = Qt.UserRole
 DEVICE_TRUSTED_ROLE = Qt.UserRole + 1
 DEVICE_ONLINE_ROLE = Qt.UserRole + 2
 DEVICE_ID_ROLE = Qt.UserRole + 3
+
+
+def configured_log_level() -> int:
+    return logging.DEBUG if os.environ.get("LOCALDROP_LOG_LEVEL", "INFO").upper() == "DEBUG" else logging.INFO
 
 
 @dataclass
@@ -71,6 +80,7 @@ class UiBridge(QObject):
     transport_changed = Signal(object)
     trust_changed = Signal()
     radio_loaded = Signal(object)
+    network_setup_result = Signal(object)
 
     def _wait(self, signal: Signal, payload: object, timeout: int = 300):
         request = Request(payload)
@@ -291,6 +301,13 @@ class MainWindow(QMainWindow):
         self.scan_pending = False
         self.discovery: Discovery | None = None
         self._closing = False
+        self._ethernet_wait_started: float | None = None
+        self._waiting_warned = False
+        self._network_problem = False
+        self._managed_rules_known = False
+        self._ethernet_connected_once = False
+        self._last_ethernet_state: EthernetState | None = None
+        self._setup_pending = False
         self.refresh_animation_index = 0
         self.refresh_in_progress = False
         self.refresh_animation_timer = QTimer(self)
@@ -314,6 +331,10 @@ class MainWindow(QMainWindow):
         self.expiry_timer.timeout.connect(self.prune_nearby_devices)
         self.expiry_timer.start()
         if sys.platform == "win32":
+            self.network_setup_timer = QTimer(self)
+            self.network_setup_timer.setInterval(5000)
+            self.network_setup_timer.timeout.connect(self.check_network_readiness)
+            self.network_setup_timer.start()
             threading.Thread(target=self._load_radio, daemon=True,
                              name="wifi-direct-load").start()
 
@@ -345,7 +366,8 @@ class MainWindow(QMainWindow):
                                 self.bridge.radio_event.emit, public_key=self.identity.public_b64,
                                 display_name=self.identity.display_name)
         except Exception as exc:
-            logger.exception("Wi-Fi Direct backend failed to load")
+            logger.warning("Wi-Fi Direct unavailable. LAN and Ethernet remain available: %s", exc)
+            logger.debug("Wi-Fi Direct load failure", exc_info=True)
             self.bridge.radio_event.emit({"event": "fatal", "phase": "radio_startup", "message": str(exc)})
             return
         if self._closing:
@@ -362,16 +384,17 @@ class MainWindow(QMainWindow):
         try:
             started = radio.start()
         except Exception as exc:
-            logger.exception("Wi-Fi Direct backend failed to start")
+            logger.warning("Wi-Fi Direct unavailable. LAN and Ethernet remain available: %s", exc)
+            logger.debug("Wi-Fi Direct startup failure", exc_info=True)
             self.radio_ready = False
             self.radio_status.setText("Wi-Fi Direct unavailable")
-            self.status.setText(f"Wi-Fi Direct unavailable: {exc}")
+            self.status.setText("Wi-Fi Direct unavailable. LAN and Ethernet remain available.")
             return
         if started:
             self.status.setText("Starting Wi-Fi Direct...")
             self.scan_timer.start()
         else:
-            self.status.setText("Wi-Fi Direct unavailable. Run: python -m secure_share.diagnostics")
+            self.status.setText("Wi-Fi Direct unavailable. LAN and Ethernet remain available.")
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -430,6 +453,9 @@ class MainWindow(QMainWindow):
         self.refresh_button.setToolTip("Refresh nearby devices")
         self.refresh_button.setAccessibleName("Refresh nearby devices")
         device_header.addWidget(self.refresh_button)
+        if sys.platform == "win32":
+            self.network_setup_button = QPushButton("Network help")
+            device_header.addWidget(self.network_setup_button)
         root.addLayout(device_header)
 
         self.devices = QListWidget()
@@ -496,6 +522,9 @@ class MainWindow(QMainWindow):
         self.bridge.radio_event.connect(self.handle_radio_event)
         self.bridge.discovery_changed.connect(self.handle_discovery)
         self.bridge.transport_changed.connect(self.set_transfer_transport)
+        self.bridge.network_setup_result.connect(self.finish_network_setup)
+        if sys.platform == "win32":
+            self.network_setup_button.clicked.connect(self.show_network_setup)
         self.bridge.trust_changed.connect(self.refresh_nearby_devices)
         self.bridge.radio_loaded.connect(self._finish_radio_load)
         self.file_list.files_dropped.connect(self.add_paths)
@@ -540,8 +569,11 @@ class MainWindow(QMainWindow):
             self.transport_badge.hide()
             return
         value = getattr(transport, "value", str(transport))
-        wifi_direct = value == Transport.WIFI_DIRECT.value
-        label = "Wi-Fi Direct" if wifi_direct else "LAN"
+        label = value if value in {item.value for item in TransportMethod} else TransportMethod.UNKNOWN_LAN.value
+        wifi_direct = label == TransportMethod.WIFI_DIRECT.value
+        if label == TransportMethod.ETHERNET.value:
+            self._ethernet_connected_once = True
+            self._network_problem = False
         dark_theme = self.palette().color(QPalette.Base).lightness() < 128
         if wifi_direct:
             foreground, background = (("#e9d5ff", "#581c87") if dark_theme
@@ -549,7 +581,7 @@ class MainWindow(QMainWindow):
         else:
             foreground, background = (("#bfdbfe", "#1e3a8a") if dark_theme
                                       else ("#1e40af", "#dbeafe"))
-        self.transport_badge.setText(label)
+        self.transport_badge.setText(f"Via {label}")
         self.transport_badge.setStyleSheet(
             f"color: {foreground}; background: {background}; border-radius: 9px; "
             "padding: 4px 10px; font-size: 11px; font-weight: 700;"
@@ -680,6 +712,119 @@ class MainWindow(QMainWindow):
         else:
             QTimer.singleShot(800, self.finish_refresh_animation)
 
+    def check_network_readiness(self) -> None:
+        if sys.platform != "win32" or self._closing:
+            return
+        report = assess(adapter_states(), discovery_available=self.discovery is not None,
+                        peer_discovered=bool(self.lan_peers), tcp_failed=self._network_problem,
+                        firewall_rule_missing=not self._managed_rules_known,
+                        connection_succeeded=self._ethernet_connected_once and not self._network_problem)
+        if report.ethernet != self._last_ethernet_state:
+            logger.info("Ethernet state: %s%s", report.ethernet.value,
+                        f" ({report.address})" if report.address else "")
+            self._last_ethernet_state = report.ethernet
+        if report.ethernet == EthernetState.WAITING_FOR_ADDRESS:
+            self._ethernet_wait_started = self._ethernet_wait_started or time.monotonic()
+            if time.monotonic() - self._ethernet_wait_started >= 20:
+                self.network_setup_button.setText("Network setup needed")
+                if not self._waiting_warned:
+                    logger.warning("Ethernet is still waiting for a Windows IPv4 address")
+                    self._waiting_warned = True
+        else:
+            self._ethernet_wait_started = None
+            self._waiting_warned = False
+            needs_help = self._network_problem or report.peer == PeerState.DISCOVERY_UNAVAILABLE
+            self.network_setup_button.setText("Network setup needed" if needs_help else "Network help")
+
+    def show_network_setup(self) -> None:
+        if self._setup_pending:
+            return
+        if self.workflow_active or self.receiving:
+            self.status.setText("Finish the current transfer before changing network setup.")
+            return
+        report = assess(adapter_states(), discovery_available=self.discovery is not None,
+                        peer_discovered=bool(self.lan_peers), tcp_failed=self._network_problem,
+                        firewall_rule_missing=not self._managed_rules_known,
+                        connection_succeeded=self._ethernet_connected_once and not self._network_problem)
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("LocalDrop network setup")
+        dialog.setText(report.message)
+        dialog.setInformativeText(
+            "Windows normally assigns an Ethernet address automatically. "
+            "LocalDrop does not change IP addresses. If both computers still lack an address, "
+            "ask your network administrator for compatible manual settings."
+        )
+        retry = dialog.addButton("Retry", QMessageBox.ActionRole)
+        configure = None
+        if report.address and report.ethernet in (EthernetState.APIPA, EthernetState.IPV4):
+            configure = dialog.addButton("Allow LocalDrop through firewall…", QMessageBox.ActionRole)
+        diagnostics = dialog.addButton("View diagnostics", QMessageBox.ActionRole)
+        remove = dialog.addButton("Remove LocalDrop rules…", QMessageBox.ActionRole)
+        dialog.addButton("Close", QMessageBox.RejectRole)
+        dialog.exec()
+        chosen = dialog.clickedButton()
+        if chosen is retry:
+            if self.discovery:
+                self.discovery.refresh()
+            self.check_network_readiness()
+        elif chosen is diagnostics:
+            lines = [f"{state.name} (index {state.interface_index}): "
+                     f"{'physical' if state.physical else 'virtual'}, "
+                     f"{'connected' if state.connected else 'disconnected'}, IPv4 {state.addresses}"
+                     for state in adapter_states() if state.physical or state.addresses]
+            QMessageBox.information(self, "Network diagnostics",
+                                    f"File listener: TCP {self.network.port}\n" + "\n".join(lines))
+        elif chosen is remove or (configure is not None and chosen is configure):
+            action = "install" if chosen is configure else "remove"
+            if action == "install":
+                state = next((item for item in adapter_states()
+                              if item.interface_index == report.interface_index), None)
+                try:
+                    plan = plan_for_adapter(sys.executable, self.network.port, state)
+                except (ValueError, TypeError) as exc:
+                    self.status.setText(f"Network changed: {exc}. Retry setup.")
+                    return
+                detail = (f"Allow this LocalDrop executable:\n{plan.program}\n\n"
+                          f"On {plan.interface_alias}, allow inbound UDP 5353 and TCP {plan.port} "
+                          "from the local subnet on Public and Private networks. "
+                          "Windows will ask for administrator approval. No other rules or IP settings will change.")
+            else:
+                plan = FirewallPlan(str(Path(sys.executable).resolve()), 0, "", self.network.port)
+                detail = ("Remove only LocalDrop-managed firewall rules for this Python executable. "
+                          "Other applications' rules and network settings will remain unchanged. "
+                          "Windows will ask for administrator approval.")
+            if QMessageBox.question(self, "Approve LocalDrop firewall change", detail,
+                                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                self.status.setText("Network setup cancelled.")
+                return
+            self.status.setText("Waiting for Windows administrator approval…")
+            self._setup_pending = True
+            self.network_setup_button.setEnabled(False)
+            def setup_worker() -> None:
+                try:
+                    result = run_with_consent(plan, action)
+                except Exception as exc:
+                    logger.exception("Firewall setup worker failed")
+                    result = (False, f"Firewall setup failed: {exc}")
+                if not self._closing:
+                    self.bridge.network_setup_result.emit(result)
+            threading.Thread(target=setup_worker, daemon=True, name="firewall-setup").start()
+
+    @Slot(object)
+    def finish_network_setup(self, result) -> None:
+        self._setup_pending = False
+        self.network_setup_button.setEnabled(True)
+        succeeded, message = result
+        self.status.setText(message)
+        if succeeded:
+            self._network_problem = False
+            self._managed_rules_known = "removed" not in message.lower()
+            if self.discovery:
+                self.discovery.refresh()
+            logger.info("LocalDrop firewall setup: %s", message)
+        else:
+            logger.warning("LocalDrop firewall setup: %s", message)
+
     def start_refresh_animation(self) -> None:
         if self.refresh_in_progress:
             return
@@ -758,7 +903,7 @@ class MainWindow(QMainWindow):
                 return
             self.send_started_at = time.monotonic()
             self.workflow_active, self.send_started = True, True
-            self.set_transfer_transport(Transport.LAN)
+            self.set_transfer_transport(None)
             self.attempt_id = uuid.uuid4().hex
             observed = self.discovery.routes_for(peer.device_id) if self.discovery else [peer]
             by_endpoint = {f"{route.host}:{route.port}": route
@@ -769,7 +914,7 @@ class MainWindow(QMainWindow):
             routes.sort(key=lambda route: not (getattr(route, "physical_ethernet", False)
                                               and getattr(route, "interface_index", None) is not None))
             routes = routes[:4]  # At most four distinct eight-second TCP attempts.
-            logger.info("LAN routes for %s: %s", peer.device_id,
+            logger.debug("LAN routes for %s: %s", peer.device_id,
                         [(route.host, route.local_interface, getattr(route, "interface_index", None),
                           getattr(route, "physical_ethernet", False))
                          for route in routes])
@@ -788,7 +933,7 @@ class MainWindow(QMainWindow):
             return
         self.send_started_at = time.monotonic()
         self.attempt_id = uuid.uuid4().hex
-        self.set_transfer_transport(Transport.WIFI_DIRECT)
+        self.set_transfer_transport(None)
         self.selected_endpoint = dict(peer)
         self.pending_radio_id = radio_id
         self.pending_peer = None
@@ -824,7 +969,8 @@ class MainWindow(QMainWindow):
     def handle_radio_event(self, event: dict) -> None:
         kind = event.get("event", "")
         if "error" in kind or kind == "fatal":
-            logger.error("Radio event: %s", event)
+            logger.warning("Wi-Fi Direct unavailable. LAN and Ethernet remain available: %s", event.get("message", kind))
+            logger.debug("Radio event: %s", event)
         else:
             logger.info("Radio event: %s", event)
         if kind == "ready":
@@ -880,9 +1026,11 @@ class MainWindow(QMainWindow):
             state = str(event.get("status", ""))
             if state == "ABORTED":
                 self.radio_ready = False
+                self.radio_peers.clear()
                 self.radio_status.setText("Wi-Fi Direct unavailable")
+                self.refresh_nearby_devices()
                 if not self.workflow_active and not self.receiving:
-                    self.status.setText(f"Windows stopped Wi-Fi Direct: {event.get('error')}. Check Wi-Fi and adapter drivers.")
+                    self.status.setText("Wi-Fi Direct unavailable. LAN and Ethernet remain available.")
             elif state == "STARTED":
                 self.radio_ready = True
                 self.radio_status.setText("Wi-Fi Direct ready")
@@ -893,9 +1041,13 @@ class MainWindow(QMainWindow):
                 return
             if kind == "fatal":
                 self.radio_ready = False
+                self.radio_peers.clear()
                 self.radio_status.setText("Wi-Fi Direct unavailable")
+                self.refresh_nearby_devices()
             if not self.workflow_active or (self.selected_endpoint or {}).get("route") != "lan":
-                self.status.setText(f"{event.get('phase', 'Radio')}: {event.get('message', 'Connection failed')}")
+                self.status.setText("Wi-Fi Direct unavailable. LAN and Ethernet remain available."
+                                    if kind == "fatal" else
+                                    f"{event.get('phase', 'Radio')}: {event.get('message', 'Connection failed')}")
                 if self.workflow_active:
                     self.reset_workflow()
         elif kind == "wifi_direct_connection_status" and event.get("status") == "DISCONNECTED":
@@ -1095,10 +1247,9 @@ class MainWindow(QMainWindow):
     def update_progress(self, progress) -> None:
         self.progress.setRange(0, 100)
         self.progress.setValue(progress.percent)
-        if progress.direction != "receive":
-            return
+        verb = "Receiving" if progress.direction == "receive" else "Sending"
         self.receive_file_label.setText(
-            f"Receiving {progress.current_file}  ·  File {progress.file_index} of {progress.total_files}"
+            f"{verb} {progress.current_file}  ·  File {progress.file_index} of {progress.total_files}"
         )
         self.receive_summary_label.setText(
             f"{progress.files_completed} of {progress.total_files} files complete  ·  "
@@ -1176,7 +1327,7 @@ class MainWindow(QMainWindow):
                 self._send_lan_route(routes[next_index])
                 return
         if (getattr(result, "may_fallback", False) and self.selected_endpoint
-                and self.selected_endpoint.get("route") == "lan" and self.radio):
+                and self.selected_endpoint.get("route") == "lan" and self.radio and self.radio_ready):
             match = next(((radio_id, peer) for radio_id, peer in self.radio_peers.items()
                           if peer.get("device_id") == self.selected_endpoint["device_id"]), None)
             if match and self.selected_endpoint.get("supports_wifi_direct", False):
@@ -1184,7 +1335,7 @@ class MainWindow(QMainWindow):
                 self.pending_radio_id = radio_id
                 self.selected_endpoint = dict(peer)
                 self.send_started = False
-                self.set_transfer_transport(Transport.WIFI_DIRECT)
+                self.set_transfer_transport(None)
                 self.status.setText("LAN unavailable; trying Wi-Fi Direct...")
                 try:
                     self.radio.connect_wifi_direct(radio_id, self.attempt_id)
@@ -1192,6 +1343,9 @@ class MainWindow(QMainWindow):
                 except RuntimeError as exc:
                     self.status.setText(f"Wi-Fi Direct fallback failed: {exc}")
         if self.selected_endpoint and self.selected_endpoint.get("route") == "lan":
+            self._network_problem = True
+            if hasattr(self, "network_setup_button"):
+                self.network_setup_button.setText("Network setup needed")
             self.status.setText("Could not reach this device on the LAN. Check that both devices are on the same subnet and allow the app through the firewall.")
         self.finish_transfer(False)
 
@@ -1232,6 +1386,8 @@ class MainWindow(QMainWindow):
         if self.scan_timer:
             self.scan_timer.stop()
         self.expiry_timer.stop()
+        if sys.platform == "win32":
+            self.network_setup_timer.stop()
         if self.radio:
             self.radio.close()
         discovery, self.discovery = self.discovery, None
@@ -1245,10 +1401,12 @@ class MainWindow(QMainWindow):
 
 def main() -> None:
     logging.basicConfig(
-        level=logging.DEBUG,
+        level=configured_log_level(),
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
         datefmt="%H:%M:%S",
     )
+    if configured_log_level() != logging.DEBUG:
+        logging.getLogger("zeroconf").setLevel(logging.WARNING)
 
     def report_uncaught(exception_type, exception, traceback):
         logger.critical("Uncaught application error", exc_info=(exception_type, exception, traceback))

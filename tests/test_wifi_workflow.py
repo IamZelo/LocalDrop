@@ -1,4 +1,5 @@
 import base64
+import logging
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,6 +10,12 @@ from radio_test_support import load
 app = load("app")
 
 class WorkflowTests(unittest.TestCase):
+    def test_normal_logging_is_info_and_debug_is_opt_in(self):
+        with patch.dict(app.os.environ, {}, clear=True):
+            self.assertEqual(app.configured_log_level(), logging.INFO)
+        with patch.dict(app.os.environ, {"LOCALDROP_LOG_LEVEL": "DEBUG"}):
+            self.assertEqual(app.configured_log_level(), logging.DEBUG)
+
     def setUp(self):
         self.window = object.__new__(app.MainWindow)
         w = self.window
@@ -164,6 +171,31 @@ class WorkflowTests(unittest.TestCase):
         self.assertFalse(self.window.radio_ready)
         self.window.reset_workflow.assert_not_called()
         self.window.network.cancel_active_transfer.assert_not_called()
+
+    def test_confirmed_transport_badge_updates_after_lan_fallback(self):
+        self.window.transport_badge = Mock()
+        self.window.palette = Mock()
+        self.window.palette.return_value.color.return_value.lightness.return_value = 200
+        self.window._network_problem = True
+        self.window.set_transfer_transport(None)
+        self.window.transport_badge.hide.assert_called_once()
+        self.window.set_transfer_transport(app.TransportMethod.WIFI_LAN)
+        self.window.transport_badge.setText.assert_called_with("Via Wi-Fi LAN")
+        self.window.set_transfer_transport(app.TransportMethod.ETHERNET)
+        self.window.transport_badge.setText.assert_called_with("Via Ethernet")
+        self.assertFalse(self.window._network_problem)
+
+    def test_sender_progress_shows_speed_and_remaining_time(self):
+        for name in ("receive_file_label", "receive_summary_label", "receive_rate_label",
+                     "receive_details"):
+            setattr(self.window, name, Mock())
+        progress = SimpleNamespace(percent=62, direction="send", current_file="large-test.bin",
+                                   file_index=1, total_files=1, files_completed=0,
+                                   bytes_transferred=620, total_bytes=1000,
+                                   bytes_per_second=74_200_000, eta_seconds=8)
+        self.window.update_progress(progress)
+        self.window.receive_file_label.setText.assert_called_with("Sending large-test.bin  ·  File 1 of 1")
+        self.assertIn("8", self.window.receive_rate_label.setText.call_args.args[0])
 
     def test_offline_trusted_device_can_be_revoked(self):
         item = Mock()
