@@ -11,7 +11,7 @@ from typing import Callable
 from zeroconf import IPVersion, ServiceBrowser, ServiceInfo, ServiceListener, Zeroconf
 
 from .connectivity import Transport
-from .ethernet import EthernetAddress, ethernet_addresses, matching_ethernet
+from .ethernet import EthernetAddress, adapter_states, ethernet_addresses, matching_ethernet
 from .identity import unb64
 from .protocol import SERVICE_TYPE
 
@@ -78,6 +78,7 @@ class DiscoveredPeer:
     fresh_at: float = 0.0
     capabilities: frozenset[str] = LAN_CAPABILITY
     interface_index: int | None = None
+    physical_ethernet: bool = False
 
     @property
     def supports_wifi_direct(self) -> bool:
@@ -104,8 +105,10 @@ def peers_from_service(info: ServiceInfo, own_device_id: str, now: float | None 
         if address in seen or not _usable_ipv4(address, remote=True):
             continue
         seen.add(address)
+        ethernet_hint = address in props.get("eth", "").split(",")
         result.append(DiscoveredPeer(info.name, address, int(info.port), device_id, display_name,
-                                     public_key, version, Transport.LAN, None, observed_at, capabilities))
+                                     public_key, version, Transport.LAN, None, observed_at, capabilities,
+                                     None, ethernet_hint))
     return result
 
 
@@ -118,7 +121,7 @@ def _route_score(peer: DiscoveredPeer, local_addresses: list[str]) -> tuple[int,
         prefix_match = max(prefix_match, 32 if difference == 0 else 32 - difference.bit_length())
     # Prefer a matching Ethernet route; otherwise retain the existing LAN
     # preference for private addresses over APIPA/link-local addresses.
-    return (1 if peer.interface_index is not None else 0,
+    return (1 if peer.physical_ethernet and peer.interface_index is not None else 0,
             0 if remote.is_link_local else 1, prefix_match, peer.fresh_at)
 
 
@@ -130,8 +133,9 @@ def _ethernet_route(peer: DiscoveredPeer, interfaces: list[EthernetAddress]) -> 
 
 
 class _Listener(ServiceListener):
-    def __init__(self, owner: "Discovery"):
+    def __init__(self, owner: "Discovery", generation: int = 0):
         self.owner = owner
+        self.generation = generation
 
     def add_service(self, zc: Zeroconf, service_type: str, name: str) -> None:
         self._update(zc, service_type, name)
@@ -140,13 +144,14 @@ class _Listener(ServiceListener):
         self._update(zc, service_type, name)
 
     def remove_service(self, zc: Zeroconf, service_type: str, name: str) -> None:
-        self.owner._remove(name)
+        self.owner._remove(name, generation=self.generation)
 
     def _update(self, zc: Zeroconf, service_type: str, name: str) -> None:
         info = zc.get_service_info(service_type, name, timeout=1500)
         if not info:
             return
-        self.owner._update_service(name, peers_from_service(info, self.owner.device_id))
+        self.owner._update_service(name, peers_from_service(info, self.owner.device_id),
+                                   generation=self.generation)
 
 
 class Discovery:
@@ -170,7 +175,9 @@ class Discovery:
         self.capabilities = capabilities
         self.peers: dict[str, dict[str, DiscoveredPeer]] = {}
         self.lock = threading.Lock()
-        self.registration_lock = threading.Lock()
+        self.registration_lock = threading.RLock()
+        self.generation = 0
+        self._stop_monitor = threading.Event()
         self.zc = Zeroconf(ip_version=IPVersion.V4Only)
         self.instance = f"LocalSecureShare-{device_id[:10]}.{SERVICE_TYPE}"
         self.server = f"{socket.gethostname().replace('.', '-')}.local."
@@ -178,14 +185,81 @@ class Discovery:
         self.zc.register_service(self.info)
         self.listener = _Listener(self)
         self.browser = ServiceBrowser(self.zc, SERVICE_TYPE, self.listener)
+        self._network_signature = self.network_signature()
+        self.log_interfaces()
+        self._pending_signature = None
+        self._pending_since = 0.0
+        self._monitor = threading.Thread(target=self._monitor_network, name="lan-network-monitor", daemon=True)
+        self._monitor.start()
+
+    @staticmethod
+    def network_signature() -> tuple:
+        states = adapter_states()
+        return (tuple(sorted((state.interface_index, state.interface_type, state.connected,
+                              state.physical, state.addresses) for state in states
+                             if state.physical or state.addresses)),
+                tuple(_ipv4_addresses()))
+
+    @staticmethod
+    def log_interfaces() -> None:
+        for state in adapter_states():
+            if not state.physical and not state.addresses:
+                continue
+            logger.info("Interface %s index=%d type=%d %s connected=%s IPv4=%s",
+                        state.name, state.interface_index, state.interface_type,
+                        "physical" if state.physical else "virtual", state.connected, state.addresses)
+            if state.physical and state.connected and state.interface_type == 6 and not state.addresses:
+                logger.info("Ethernet %s is initializing; waiting for DHCP or APIPA", state.name)
+
+    def _monitor_network(self) -> None:
+        while not self._stop_monitor.wait(3):
+            try:
+                self.poll_network_change()
+            except Exception:
+                logger.exception("Network change check failed; will retry")
+
+    def poll_network_change(self, now: float | None = None) -> bool:
+        """Debounce adapter changes and rebuild sockets after the state settles."""
+        signature = self.network_signature()
+        current = time.monotonic() if now is None else now
+        if signature == self._network_signature:
+            self._pending_signature = None
+            return False
+        if signature != self._pending_signature:
+            self._pending_signature, self._pending_since = signature, current
+            logger.info("Network configuration changed; waiting for addresses to settle")
+            self.log_interfaces()
+            return False
+        if current - self._pending_since < 2:
+            return False
+        with self.registration_lock:
+            if self._stop_monitor.is_set():
+                return False
+            logger.info("Recreating mDNS sockets after network configuration change")
+            self.browser.cancel()
+            self.zc.close()
+            self.generation += 1
+            with self.lock:
+                self.peers.clear()
+            self.on_change([])
+            self.zc = Zeroconf(ip_version=IPVersion.V4Only)
+            self.info = self._registration_info(self.display_name, _ipv4_addresses())
+            self.zc.register_service(self.info)
+            self.listener = _Listener(self, self.generation)
+            self.browser = ServiceBrowser(self.zc, SERVICE_TYPE, self.listener)
+            self._network_signature = signature
+            self._pending_signature = None
+        return True
 
     def _registration_info(self, display_name: str, addresses: list[bytes]) -> ServiceInfo:
+        ethernet = ",".join(item.address for item in ethernet_addresses())
         return ServiceInfo(
             SERVICE_TYPE,
             self.instance,
             port=self.port,
             properties={"id": self.device_id, "name": display_name, "v": str(DISCOVERY_VERSION),
-                        "key": self.public_key, "cap": ",".join(sorted(self.capabilities))},
+                        "key": self.public_key, "cap": ",".join(sorted(self.capabilities)),
+                        "eth": ethernet},
             server=self.server,
             addresses=addresses,
         )
@@ -209,16 +283,20 @@ class Discovery:
                     for services in self.peers.values() for peer in services.values()
                     if peer.device_id == device_id]
 
-    def _update_service(self, name: str, peers: list[DiscoveredPeer]) -> None:
+    def _update_service(self, name: str, peers: list[DiscoveredPeer], generation: int | None = None) -> None:
         if not peers:
             return
         with self.lock:
+            if generation is not None and generation != self.generation:
+                return
             self.peers[name] = {peer.host: peer for peer in peers}
             snapshot = self._snapshot()
         self.on_change(snapshot)
 
-    def _remove(self, name: str) -> None:
+    def _remove(self, name: str, generation: int | None = None) -> None:
         with self.lock:
+            if generation is not None and generation != self.generation:
+                return
             self.peers.pop(name, None)
             snapshot = self._snapshot()
         self.on_change(snapshot)
@@ -240,26 +318,30 @@ class Discovery:
 
     def refresh(self) -> None:
         """Re-advertise current addresses and issue a fresh browse for LAN peers."""
-        self.refresh_registration()
-        old_browser = self.browser
-        old_browser.cancel()
-        self.browser = ServiceBrowser(self.zc, SERVICE_TYPE, self.listener)
+        with self.registration_lock:
+            self.refresh_registration()
+            self.browser.cancel()
+            self.browser = ServiceBrowser(self.zc, SERVICE_TYPE, self.listener)
         logger.info("Restarted mDNS browse for an immediate LAN refresh")
 
     def prune(self, now: float | None = None) -> None:
         cutoff = (now or time.monotonic()) - STALE_AFTER
         with self.lock:
+            changed = False
             for name, routes in list(self.peers.items()):
                 current = {host: peer for host, peer in routes.items() if peer.fresh_at >= cutoff}
+                changed |= len(current) != len(routes)
                 if current:
                     self.peers[name] = current
                 else:
                     del self.peers[name]
-            snapshot = self._snapshot()
-        self.on_change(snapshot)
+            snapshot = self._snapshot() if changed else None
+        if snapshot is not None:
+            self.on_change(snapshot)
 
     def close(self) -> None:
-        self.browser.cancel()
-        # Zeroconf.close() already withdraws registered services. Calling
-        # unregister_service first repeats the goodbye broadcast and delays exit.
-        self.zc.close()
+        self._stop_monitor.set()
+        with self.registration_lock:
+            self.browser.cancel()
+            # Zeroconf.close() withdraws registered services.
+            self.zc.close()

@@ -307,6 +307,14 @@ class NetworkManager:
             self._links.clear()
             self._authorizations.clear()
 
+    def clear_lan_authorizations(self) -> None:
+        """Discard mDNS routes after network reconfiguration without touching radio links."""
+        with self._link_condition:
+            self._authorizations = {
+                key: value for key, value in self._authorizations.items()
+                if value.transport != Transport.LAN
+            }
+
     def _accept_loop(self) -> None:
         while self.running:
             try:
@@ -431,11 +439,15 @@ class NetworkManager:
                 phase = "connect"
                 self.callbacks.status(f"Connecting to file server {peer.host}:{peer.port}...")
                 connect_error = None
-                for attempt in range(1, CONNECT_ATTEMPTS + 1):
+                # LAN discovery can supply several addresses. Give each address
+                # one TCP attempt so a dead APIPA endpoint cannot consume the
+                # whole connection budget. Radio negotiation may still settle.
+                attempts = 1 if peer.transport == Transport.LAN else CONNECT_ATTEMPTS
+                for attempt in range(1, attempts + 1):
                     self._check_cancelled(cancel_event, "connect")
                     try:
                         self.callbacks.status(
-                            f"Connecting to file server ({attempt}/{CONNECT_ATTEMPTS})..."
+                            f"Connecting to file server ({attempt}/{attempts})..."
                         )
                         sock = self._connect(
                             peer,
@@ -447,7 +459,7 @@ class NetworkManager:
                         break
                     except NetworkError as exc:
                         connect_error = exc
-                        if attempt == CONNECT_ATTEMPTS:
+                        if not exc.retryable or attempt == attempts:
                             raise
                         logger.warning(
                             "%s route is not ready; retrying TCP connection in %ss: %s",

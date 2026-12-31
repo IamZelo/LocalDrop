@@ -340,9 +340,14 @@ class MainWindow(QMainWindow):
             self.bridge.discovery_changed.emit(peers)
 
     def _load_radio(self) -> None:
-        radio = NativeRadio(self.identity.device_id, self.network.port,
-                            self.bridge.radio_event.emit, public_key=self.identity.public_b64,
-                            display_name=self.identity.display_name)
+        try:
+            radio = NativeRadio(self.identity.device_id, self.network.port,
+                                self.bridge.radio_event.emit, public_key=self.identity.public_b64,
+                                display_name=self.identity.display_name)
+        except Exception as exc:
+            logger.exception("Wi-Fi Direct backend failed to load")
+            self.bridge.radio_event.emit({"event": "fatal", "phase": "radio_startup", "message": str(exc)})
+            return
         if self._closing:
             radio.close()
         else:
@@ -354,7 +359,15 @@ class MainWindow(QMainWindow):
             radio.close()
             return
         self.radio = radio
-        if radio.start():
+        try:
+            started = radio.start()
+        except Exception as exc:
+            logger.exception("Wi-Fi Direct backend failed to start")
+            self.radio_ready = False
+            self.radio_status.setText("Wi-Fi Direct unavailable")
+            self.status.setText(f"Wi-Fi Direct unavailable: {exc}")
+            return
+        if started:
             self.status.setText("Starting Wi-Fi Direct...")
             self.scan_timer.start()
         else:
@@ -753,7 +766,13 @@ class MainWindow(QMainWindow):
             ranked = self.store.rank_endpoints(peer.device_id, list(by_endpoint))
             routes = [by_endpoint[endpoint] for endpoint in ranked]
             # Prefer a discovered Ethernet route, even when Wi-Fi is online.
-            routes.sort(key=lambda route: getattr(route, "interface_index", None) is None)
+            routes.sort(key=lambda route: not (getattr(route, "physical_ethernet", False)
+                                              and getattr(route, "interface_index", None) is not None))
+            routes = routes[:4]  # At most four distinct eight-second TCP attempts.
+            logger.info("LAN routes for %s: %s", peer.device_id,
+                        [(route.host, route.local_interface, getattr(route, "interface_index", None),
+                          getattr(route, "physical_ethernet", False))
+                         for route in routes])
             self.selected_endpoint = {"device_id": peer.device_id, "name": peer.display_name,
                                       "public_key": peer.public_key, "route": "lan",
                                       "supports_wifi_direct": peer.supports_wifi_direct,
@@ -862,7 +881,8 @@ class MainWindow(QMainWindow):
             if state == "ABORTED":
                 self.radio_ready = False
                 self.radio_status.setText("Wi-Fi Direct unavailable")
-                self.status.setText(f"Windows stopped Wi-Fi Direct: {event.get('error')}. Check Wi-Fi and adapter drivers.")
+                if not self.workflow_active and not self.receiving:
+                    self.status.setText(f"Windows stopped Wi-Fi Direct: {event.get('error')}. Check Wi-Fi and adapter drivers.")
             elif state == "STARTED":
                 self.radio_ready = True
                 self.radio_status.setText("Wi-Fi Direct ready")
@@ -871,11 +891,13 @@ class MainWindow(QMainWindow):
         elif kind in ("wifi_direct_error", "error", "fatal"):
             if event.get("attempt_id") and event["attempt_id"] != self.attempt_id:
                 return
-            self.status.setText(f"{event.get('phase', 'Radio')}: {event.get('message', 'Connection failed')}")
             if kind == "fatal":
                 self.radio_ready = False
                 self.radio_status.setText("Wi-Fi Direct unavailable")
-            self.reset_workflow()
+            if not self.workflow_active or (self.selected_endpoint or {}).get("route") != "lan":
+                self.status.setText(f"{event.get('phase', 'Radio')}: {event.get('message', 'Connection failed')}")
+                if self.workflow_active:
+                    self.reset_workflow()
         elif kind == "wifi_direct_connection_status" and event.get("status") == "DISCONNECTED":
             self.network.clear_links()
             # Active socket operations report their own error with the transfer phase.
@@ -977,12 +999,13 @@ class MainWindow(QMainWindow):
         cutoff = time.monotonic() - 60
         self.radio_peers = {key: peer for key, peer in self.radio_peers.items() if peer["seen_at"] >= cutoff}
         if self.discovery:
-            self.discovery.refresh_registration()
             self.discovery.prune()
         self.refresh_nearby_devices()
 
     @Slot(object)
     def handle_discovery(self, peers: list[DiscoveredPeer]) -> None:
+        if not peers:
+            self.network.clear_lan_authorizations()
         self.lan_peers = {peer.device_id: peer for peer in peers}
         for peer in peers:
             self.store.observe_peer(peer.device_id, ",".join(sorted(peer.capabilities)))
@@ -1147,6 +1170,8 @@ class MainWindow(QMainWindow):
             next_index = int(self.selected_endpoint.get("lan_route_index", 0)) + 1
             if next_index < len(routes):
                 self.selected_endpoint["lan_route_index"] = next_index
+                logger.warning("LAN endpoint %s failed before offer; trying %s",
+                               routes[next_index - 1].host, routes[next_index].host)
                 self.status.setText("LAN endpoint unavailable; trying another address...")
                 self._send_lan_route(routes[next_index])
                 return

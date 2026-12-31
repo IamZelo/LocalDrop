@@ -113,6 +113,7 @@ class WorkflowTests(unittest.TestCase):
         cable = app.DiscoveredPeer("peer", "169.254.10.3", 45000, "peer", "Laptop", "key")
         cable.local_interface = "169.254.10.2"
         cable.interface_index = 12
+        cable.physical_ethernet = True
         self.window.lan_peers = {"peer": wifi}
         self.window.discovery = Mock()
         self.window.discovery.routes_for.return_value = [wifi, cable]
@@ -128,6 +129,41 @@ class WorkflowTests(unittest.TestCase):
         self.window.network.send_files.assert_called_once_with(
             cable, ["file"], expected_public_key="key", local_address="169.254.10.2"
         )
+
+    def test_lan_fallback_tries_distinct_apipa_endpoints_then_stops(self):
+        first = app.DiscoveredPeer("peer", "169.254.83.107", 45000, "peer", "Laptop", "key")
+        second = app.DiscoveredPeer("peer", "169.254.37.44", 45000, "peer", "Laptop", "key")
+        first.local_interface = second.local_interface = "169.254.52.43"
+        first.interface_index = second.interface_index = 3
+        self.window.selected_endpoint = {"route": "lan", "device_id": "peer", "name": "Laptop",
+                                         "supports_wifi_direct": False,
+                                         "lan_routes": [first, second], "lan_route_index": 0}
+        self.window.finish_transfer = Mock()
+        failure = SimpleNamespace(succeeded=False, may_fallback=True, cancelled=False)
+        self.window.finish_transfer_result(failure)
+        self.window.network.send_files.assert_called_once_with(
+            second, ["file"], expected_public_key="key", local_address="169.254.52.43")
+        self.window.finish_transfer_result(failure)
+        self.window.network.send_files.assert_called_once()
+        self.window.finish_transfer.assert_called_once_with(False)
+
+    def test_accepted_offer_failure_does_not_try_another_endpoint(self):
+        self.window.selected_endpoint = {"route": "lan", "lan_routes": [Mock(), Mock()],
+                                         "lan_route_index": 0}
+        self.window.finish_transfer = Mock()
+        failure = SimpleNamespace(succeeded=False, may_fallback=False, cancelled=False)
+        self.window.finish_transfer_result(failure)
+        self.window.network.send_files.assert_not_called()
+        self.window.finish_transfer.assert_called_once_with(False)
+
+    def test_radio_startup_failure_does_not_reset_lan_transfer(self):
+        self.window.selected_endpoint = {"route": "lan", "device_id": "peer"}
+        self.window.reset_workflow = Mock()
+        self.window.handle_radio_event({"event": "fatal", "phase": "wifi_direct_startup",
+                                        "message": "publisher timed out"})
+        self.assertFalse(self.window.radio_ready)
+        self.window.reset_workflow.assert_not_called()
+        self.window.network.cancel_active_transfer.assert_not_called()
 
     def test_offline_trusted_device_can_be_revoked(self):
         item = Mock()

@@ -76,6 +76,24 @@ class NetworkTransferTests(unittest.TestCase):
         self.manager.send_files(self.peer, [])
         self.manager._connect.assert_not_called()
 
+    def test_lan_tcp_failure_does_not_retry_same_endpoint(self):
+        self.peer.transport = network.Transport.LAN
+        self.manager._connect.side_effect = network.NetworkError("unreachable", phase="tcp_connect", retryable=True)
+        with patch.object(network.threading, "Thread", InlineThread):
+            self.manager.send_files(self.peer, [], expected_public_key="key")
+        self.manager._connect.assert_called_once()
+        result = self.manager.callbacks.result_finished.call_args.args[0]
+        self.assertTrue(result.may_fallback)
+
+    def test_tls_identity_failure_never_retries_or_falls_back(self):
+        self.peer.transport = network.Transport.LAN
+        self.manager._connect.side_effect = network.NetworkError("identity changed", phase="tls_handshake")
+        with patch.object(network.threading, "Thread", InlineThread):
+            self.manager.send_files(self.peer, [], expected_public_key="key")
+        self.manager._connect.assert_called_once()
+        result = self.manager.callbacks.result_finished.call_args.args[0]
+        self.assertFalse(result.may_fallback)
+
     def test_connect_error_reports_phase_and_closes_socket(self):
         del self.manager._connect
         raw = Mock()

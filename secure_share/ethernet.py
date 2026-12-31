@@ -17,6 +17,7 @@ ERROR_BUFFER_OVERFLOW = 111
 GAA_FLAG_SKIP_ANYCAST = 0x0002
 GAA_FLAG_SKIP_MULTICAST = 0x0004
 GAA_FLAG_SKIP_DNS_SERVER = 0x0008
+GAA_FLAG_INCLUDE_ALL_INTERFACES = 0x0100
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,7 @@ class EthernetAddress:
     prefix_length: int
     interface_index: int
     name: str
+    physical: bool = True
 
     def contains(self, remote_address: str) -> bool:
         remote = ipaddress.IPv4Address(remote_address)
@@ -83,57 +85,105 @@ _AdapterAddress._fields_ = [
 ]
 
 
-def ethernet_addresses() -> list[EthernetAddress]:
-    """Return active Windows Ethernet addresses without changing IP settings."""
+@dataclass(frozen=True)
+class AdapterState:
+    name: str
+    interface_index: int
+    interface_type: int
+    connected: bool
+    physical: bool
+    addresses: tuple[tuple[str, int], ...]
+
+
+class _MibIfRow2Prefix(ctypes.Structure):
+    """MIB_IF_ROW2 through InterfaceAndOperStatusFlags (Windows WCHAR is 16-bit)."""
+    _fields_ = [("interface_luid", ctypes.c_uint64), ("interface_index", ctypes.c_uint32),
+                ("interface_guid", ctypes.c_ubyte * 16),
+                ("alias", ctypes.c_uint16 * 257), ("description", ctypes.c_uint16 * 257),
+                ("physical_length", ctypes.c_uint32), ("physical_address", ctypes.c_ubyte * 32),
+                ("permanent_address", ctypes.c_ubyte * 32),
+                ("mtu", ctypes.c_uint32), ("type", ctypes.c_uint32),
+                ("tunnel_type", ctypes.c_uint32), ("media_type", ctypes.c_uint32),
+                ("physical_medium", ctypes.c_uint32), ("access_type", ctypes.c_uint32),
+                ("direction_type", ctypes.c_uint32), ("flags", ctypes.c_ubyte)]
+
+
+def _is_physical_adapter(index: int) -> bool:
+    """GetIfEntry2 reports hardware and connector flags for real NICs."""
+    try:
+        api = ctypes.WinDLL("Iphlpapi.dll").GetIfEntry2
+        api.argtypes = (ctypes.c_void_p,)
+        api.restype = ctypes.c_uint32
+        row = ctypes.create_string_buffer(2048)
+        prefix = ctypes.cast(row, ctypes.POINTER(_MibIfRow2Prefix)).contents
+        prefix.interface_index = index
+        if api(row):
+            return False
+        # HardwareInterface, ConnectorPresent, !FilterInterface, !EndPointInterface.
+        return prefix.flags & 0x85 == 0x05 and not prefix.flags & 0x02
+    except (OSError, AttributeError) as exc:
+        logger.warning("Could not classify interface %d: %s", index, exc)
+        return False
+
+
+def adapter_states() -> list[AdapterState]:
+    """Snapshot Windows adapters, including connected Ethernet awaiting an IPv4 address."""
     if sys.platform != "win32":
         return []
     try:
         api = ctypes.WinDLL("Iphlpapi.dll").GetAdaptersAddresses
     except OSError as exc:
-        logger.warning("Could not inspect Ethernet interfaces: %s", exc)
+        logger.warning("Could not inspect network interfaces: %s", exc)
         return []
     api.argtypes = (ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
                     ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32))
     api.restype = ctypes.c_uint32
     size = ctypes.c_uint32(15_000)
-    flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER
+    flags = (GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER
+             | GAA_FLAG_INCLUDE_ALL_INTERFACES)
     for _ in range(3):
         buffer = ctypes.create_string_buffer(size.value)
         try:
             result = api(socket.AF_INET, flags, None, buffer, ctypes.byref(size))
         except OSError as exc:
-            logger.warning("Could not inspect Ethernet interfaces: %s", exc)
+            logger.warning("Could not inspect network interfaces: %s", exc)
             return []
         if result == ERROR_BUFFER_OVERFLOW:
             continue
         if result:
             logger.warning("GetAdaptersAddresses failed: Windows error %d", result)
             return []
-        addresses: list[EthernetAddress] = []
+        states = []
         adapter = ctypes.cast(buffer, ctypes.POINTER(_AdapterAddress))
         while adapter:
             item = adapter.contents
-            if item.if_type == IF_TYPE_ETHERNET_CSMACD and item.oper_status == IF_OPER_STATUS_UP:
-                unicast = item.first_unicast
-                while unicast:
-                    entry = unicast.contents
-                    if entry.address.pointer and entry.address.length >= 8 and 0 < entry.prefix_length <= 32:
-                        raw = ctypes.string_at(entry.address.pointer, entry.address.length)
-                        if int.from_bytes(raw[:2], "little") == socket.AF_INET:
-                            address = socket.inet_ntoa(raw[4:8])
-                            value = ipaddress.IPv4Address(address)
-                            if (not value.is_unspecified and not value.is_loopback
-                                    and (value.is_private or value.is_link_local)):
-                                addresses.append(EthernetAddress(
-                                    address, int(entry.prefix_length),
-                                    int(item.interface_index),
-                                    item.friendly_name or item.description or "Ethernet",
-                                ))
-                    unicast = entry.next
+            addresses = []
+            unicast = item.first_unicast
+            while unicast:
+                entry = unicast.contents
+                if entry.address.pointer and entry.address.length >= 8 and 0 < entry.prefix_length <= 32:
+                    raw = ctypes.string_at(entry.address.pointer, entry.address.length)
+                    if int.from_bytes(raw[:2], "little") == socket.AF_INET:
+                        address = socket.inet_ntoa(raw[4:8])
+                        value = ipaddress.IPv4Address(address)
+                        if not value.is_unspecified and not value.is_loopback and (value.is_private or value.is_link_local):
+                            addresses.append((address, int(entry.prefix_length)))
+                unicast = entry.next
+            states.append(AdapterState(item.friendly_name or item.description or "Adapter",
+                                       int(item.interface_index), int(item.if_type),
+                                       item.oper_status == IF_OPER_STATUS_UP,
+                                       _is_physical_adapter(int(item.interface_index)), tuple(addresses)))
             adapter = item.next
-        return addresses
+        return states
     logger.warning("GetAdaptersAddresses buffer kept growing")
     return []
+
+
+def ethernet_addresses() -> list[EthernetAddress]:
+    return [EthernetAddress(address, prefix, state.interface_index, state.name)
+            for state in adapter_states()
+            if state.physical and state.connected and state.interface_type == IF_TYPE_ETHERNET_CSMACD
+            for address, prefix in state.addresses]
 
 
 def matching_ethernet(remote_address: str, addresses: list[EthernetAddress]) -> EthernetAddress | None:

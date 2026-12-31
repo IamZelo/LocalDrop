@@ -8,6 +8,37 @@ from secure_share import ethernet
 
 
 class EthernetTests(unittest.TestCase):
+    def test_windows_hardware_flags_reject_virtual_and_endpoint_interfaces(self):
+        class FakeIfEntry:
+            argtypes = None
+            restype = None
+            def __call__(self, row):
+                prefix = ctypes.cast(row, ctypes.POINTER(ethernet._MibIfRow2Prefix)).contents
+                prefix.flags = {3: 0x05, 4: 0, 5: 0x85}[prefix.interface_index]
+                return 0
+
+        with patch.object(ctypes, "WinDLL", create=True,
+                          return_value=SimpleNamespace(GetIfEntry2=FakeIfEntry())):
+            self.assertTrue(ethernet._is_physical_adapter(3))
+            self.assertFalse(ethernet._is_physical_adapter(4))
+            self.assertFalse(ethernet._is_physical_adapter(5))
+
+    def test_only_physical_connected_ethernet_is_prioritized(self):
+        states = [
+            ethernet.AdapterState("USB Ethernet", 3, 6, True, True, (("169.254.52.43", 16),)),
+            ethernet.AdapterState("Virtual Ethernet", 8, 6, True, False, (("169.254.83.107", 16),)),
+            ethernet.AdapterState("Wi-Fi", 9, 71, True, True, (("192.168.1.2", 24),)),
+            ethernet.AdapterState("Unplugged", 10, 6, False, True, ()),
+        ]
+        with patch.object(ethernet, "adapter_states", return_value=states):
+            self.assertEqual([item.address for item in ethernet.ethernet_addresses()], ["169.254.52.43"])
+
+    def test_connected_ethernet_without_ipv4_is_initializing(self):
+        state = ethernet.AdapterState("Cable", 3, 6, True, True, ())
+        with patch.object(ethernet, "adapter_states", return_value=[state]):
+            self.assertEqual(ethernet.ethernet_addresses(), [])
+        self.assertTrue(state.connected and state.physical and not state.addresses)
+
     def test_matching_route_prefers_longest_ethernet_prefix(self):
         interfaces = [
             ethernet.EthernetAddress("169.254.10.2", 16, 4, "Cable"),
@@ -46,8 +77,15 @@ class EthernetTests(unittest.TestCase):
                 ctypes.memmove(buffer, ctypes.byref(wifi), ctypes.sizeof(wifi))
                 return 0
 
+        class FakeIfEntry:
+            def __call__(self, row):
+                prefix = ctypes.cast(row, ctypes.POINTER(ethernet._MibIfRow2Prefix)).contents
+                prefix.flags = 0x05 if prefix.interface_index == 12 else 0
+                return 0
+
         with patch.object(ethernet.sys, "platform", "win32"), patch.object(
-            ctypes, "WinDLL", create=True, return_value=SimpleNamespace(GetAdaptersAddresses=FakeApi())
+            ctypes, "WinDLL", create=True, return_value=SimpleNamespace(
+                GetAdaptersAddresses=FakeApi(), GetIfEntry2=FakeIfEntry())
         ):
             found = ethernet.ethernet_addresses()
         self.assertEqual(found, [ethernet.EthernetAddress("169.254.10.2", 16, 12, "Ethernet")])

@@ -7,11 +7,21 @@ from zeroconf import ServiceInfo
 
 from secure_share import discovery
 from secure_share.discovery import Discovery, DiscoveredPeer
-from secure_share.ethernet import EthernetAddress
+from secure_share.ethernet import AdapterState, EthernetAddress
 from secure_share.protocol import SERVICE_TYPE
 
 
 class DiscoveryTests(unittest.TestCase):
+    def test_network_signature_tracks_cable_ip_and_wifi_changes(self):
+        cable = AdapterState("Ethernet", 3, 6, True, True, ())
+        apipa = AdapterState("Ethernet", 3, 6, True, True, (("169.254.52.43", 16),))
+        wifi = AdapterState("Wi-Fi", 8, 71, True, True, (("192.168.1.22", 24),))
+        with patch.object(discovery, "adapter_states", side_effect=[[cable], [apipa], [apipa, wifi]]), patch.object(
+            discovery, "_ipv4_addresses", return_value=[socket.inet_aton("127.0.0.1")]
+        ):
+            signatures = [Discovery.network_signature() for _ in range(3)]
+        self.assertEqual(len(set(signatures)), 3)
+
     def test_ethernet_link_local_is_advertised(self):
         interface = EthernetAddress("169.254.10.2", 16, 12, "Ethernet")
         with patch.object(discovery, "ethernet_addresses", return_value=[interface]):
@@ -20,7 +30,8 @@ class DiscoveryTests(unittest.TestCase):
 
     def test_snapshot_prefers_ethernet_and_marks_source_interface(self):
         peer_wifi = DiscoveredPeer("peer", "192.168.1.20", 45000, "device", "Peer")
-        peer_cable = DiscoveredPeer("peer", "169.254.10.3", 45000, "device", "Peer")
+        peer_cable = DiscoveredPeer("peer", "169.254.10.3", 45000, "device", "Peer",
+                                    physical_ethernet=True)
         owner = object.__new__(Discovery)
         owner.peers = {"peer": {peer_wifi.host: peer_wifi, peer_cable.host: peer_cable}}
         interface = EthernetAddress("169.254.10.2", 16, 12, "Ethernet")
@@ -29,6 +40,22 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(chosen[0].host, peer_cable.host)
         self.assertEqual(chosen[0].local_interface, interface.address)
         self.assertEqual(chosen[0].interface_index, 12)
+
+    def test_peer_ethernet_hint_distinguishes_two_apipa_endpoints(self):
+        info = Mock(port=45000, name="peer")
+        info.properties = {b"id": b"device", b"name": b"Peer", b"key": b"eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg=",
+                           b"v": b"1", b"eth": b"169.254.37.44"}
+        info.parsed_scoped_addresses.return_value = ["169.254.83.107", "169.254.37.44"]
+        peers = discovery.peers_from_service(info, "self")
+        self.assertEqual([(peer.host, peer.physical_ethernet) for peer in peers],
+                         [("169.254.83.107", False), ("169.254.37.44", True)])
+        owner = object.__new__(Discovery)
+        owner.peers = {"peer": {peer.host: peer for peer in peers}}
+        with patch.object(discovery, "ethernet_addresses", return_value=[
+            EthernetAddress("169.254.52.43", 16, 3, "Cable")
+        ]):
+            chosen = owner._snapshot()[0]
+        self.assertEqual(chosen.host, "169.254.37.44")
 
     def test_dns_sd_service_label_fits_protocol_limit(self):
         label = SERVICE_TYPE.split(".", 1)[0].removeprefix("_")
@@ -59,6 +86,39 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(discovery.info.properties[b"name"], b"New Name")
         self.assertEqual(discovery.display_name, "New Name")
         discovery.zc.update_service.assert_called_once_with(discovery.info)
+
+    def test_network_change_recreates_sockets_and_clears_stale_routes(self):
+        owner = object.__new__(Discovery)
+        owner.registration_lock = threading.RLock()
+        owner.lock = threading.Lock()
+        owner._stop_monitor = threading.Event()
+        owner._network_signature = ("old",)
+        owner._pending_signature = None
+        owner._pending_since = 0
+        owner.network_signature = Mock(return_value=("new",))
+        old_browser = owner.browser = Mock()
+        old_zeroconf = owner.zc = Mock()
+        owner.generation = 0
+        owner.peers = {"old": {"host": Mock()}}
+        owner.on_change = Mock()
+        owner._registration_info = Mock(return_value=Mock())
+        owner.display_name = "Owner"
+        with patch.object(discovery, "Zeroconf") as zeroconf, patch.object(
+            discovery, "ServiceBrowser") as browser, patch.object(
+            discovery, "_ipv4_addresses", return_value=[socket.inet_aton("169.254.1.2")]
+        ), patch.object(owner, "log_interfaces"):
+            self.assertFalse(owner.poll_network_change(now=1))
+            self.assertFalse(owner.poll_network_change(now=2))
+            self.assertTrue(owner.poll_network_change(now=4))
+        old_browser.cancel.assert_called_once()
+        old_zeroconf.close.assert_called_once()
+        browser.assert_called_once()
+        zeroconf.assert_called_once()
+        owner.on_change.assert_called_once_with([])
+        self.assertEqual(owner.peers, {})
+        self.assertEqual(owner.generation, 1)
+        owner.close()
+        zeroconf.return_value.close.assert_called_once()
 
 
 if __name__ == "__main__":
