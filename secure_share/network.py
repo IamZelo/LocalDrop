@@ -297,7 +297,8 @@ class NetworkManager:
             raw_key = cert.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
             if expected_public_key and raw_key != unb64(expected_public_key):
                 raise NetworkError("The remote device identity changed; transfer stopped")
-            method = classify_transport(peer.transport, actual_local, interface_index)
+            method = classify_transport(peer.transport, actual_local, interface_index,
+                                        remote_address=peer.host)
             self._send_method = method
             logger.info("Established %s transfer connection remote=%s:%d", method.value, peer.host, peer.port)
             if self.callbacks.route_started:
@@ -305,14 +306,14 @@ class NetworkManager:
             logger.info("TLS established remote=%s:%d", peer.host, peer.port)
             return wrapped
         except Exception as exc:
-            logger.warning("Connection failed phase=%s remote=%s:%d local=%s: %s",
-                           phase, peer.host, peer.port, local_address, exc)
+            (logger.debug if phase == "tcp_connect" else logger.warning)(
+                "Connection failed phase=%s remote=%s:%d local=%s: %s",
+                phase, peer.host, peer.port, local_address, exc)
             logger.debug("Connection failure details", exc_info=True)
             (wrapped or raw).close()
             if cancel_event and cancel_event.is_set():
                 raise TransferCancelled(phase) from exc
-            hint = " Check the receiver app and Windows Firewall access for Python." if phase == "tcp_connect" else ""
-            raise NetworkError(f"{phase} to {peer.host}:{peer.port}: {exc}.{hint}", phase=phase,
+            raise NetworkError(f"{phase} to {peer.host}:{peer.port}: {exc}", phase=phase,
                                retryable=phase == "tcp_connect") from exc
 
     def authorize_route(self, remote_address: str, transport: Transport, session_id: str,
@@ -391,6 +392,20 @@ class NetworkManager:
                                  "reason=%s expires_at=%.3f", value.transport.value,
                                  value.remote_address, value.session_id, reason, value.expires_at)
 
+    def invalidate_changed_lan_routes(self, current_addresses: set[str]) -> None:
+        """Immediately drop LAN routes whose receiving interface disappeared."""
+        with self._link_condition:
+            for key, value in list(self._authorizations.items()):
+                if value.transport != Transport.LAN:
+                    continue
+                if value.local_address in current_addresses:
+                    continue
+                del self._authorizations[key]
+                logger.debug("Authorization removed transport=lan remote=%s session=%s "
+                             "reason=network_interface_changed local=%s expires_at=%.3f",
+                             value.remote_address, value.session_id, value.local_address,
+                             value.expires_at)
+
     def _accept_loop(self) -> None:
         while self.running:
             try:
@@ -443,7 +458,7 @@ class NetworkManager:
             self._check_cancelled(cancel_event, "tls_handshake")
             route_transport = (authorization.transport if authorization.local_address in (None, endpoint[0])
                                else Transport.LAN)
-            method = classify_transport(route_transport, endpoint[0])
+            method = classify_transport(route_transport, endpoint[0], remote_address=address[0])
             logger.info("Accepted %s transfer connection from %s", method.value, address[0])
             if self.callbacks.route_started:
                 self.callbacks.route_started(method)
@@ -607,10 +622,13 @@ class NetworkManager:
                     logger.info("Transfer %s canceled phase=%s", transfer_id, phase)
                     self.callbacks.status("Transfer canceled.")
                 else:
-                    logger.warning("Transfer %s failed phase=%s remote=%s:%d: %s",
-                                   transfer_id, phase, peer.host, peer.port, exc)
+                    (logger.debug if isinstance(exc, NetworkError) and exc.retryable
+                     and not offer_sent else logger.warning)(
+                        "Transfer %s failed phase=%s remote=%s:%d: %s",
+                        transfer_id, phase, peer.host, peer.port, exc)
                     logger.debug("Transfer failure details", exc_info=True)
-                    self.callbacks.status(f"Transfer failed during {phase}: {exc}")
+                    if not (isinstance(exc, NetworkError) and exc.retryable and not offer_sent):
+                        self.callbacks.status(f"Transfer failed during {phase}: {exc}")
             finally:
                 try:
                     if sock:
@@ -638,7 +656,7 @@ class NetworkManager:
 
     def _receive_files(self, sock, offer: dict,
                        cancel_event: threading.Event | None = None,
-                       method: TransportMethod = TransportMethod.UNKNOWN_LAN) -> ReceiveCompletion | None:
+                       method: TransportMethod = TransportMethod.LAN) -> ReceiveCompletion | None:
         cancel_event = cancel_event or threading.Event()
         self._check_cancelled(cancel_event, "offer")
         signature = offer.pop("signature", "")

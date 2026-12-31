@@ -23,6 +23,8 @@ class Peer:
     local_interface: str | None = None
     fresh_at: float = 0.0
     capabilities: frozenset[str] = frozenset({"lan"})
+    interface_index: int | None = None
+    physical_ethernet: bool = False
 
 def module(name, **values):
     result = types.ModuleType(name)

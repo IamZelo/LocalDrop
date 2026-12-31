@@ -110,6 +110,15 @@ class AuthorizationLifecycleTests(unittest.TestCase):
         self.assertEqual(set(self.manager._authorizations),
                          {("192.168.137.2", "wifi-direct")})
 
+    def test_network_change_invalidates_only_affected_lan_interface(self):
+        self.manager.authorize_route("192.168.1.22", network.Transport.LAN,
+                                     "mdns:peer:192.168.1.22", local_address="192.168.1.19")
+        self.manager.authorize_route("169.254.37.44", network.Transport.LAN,
+                                     "mdns:peer:169.254.37.44", local_address="169.254.52.43")
+        self.manager.invalidate_changed_lan_routes({"169.254.52.43"})
+        self.assertEqual(set(self.manager._authorizations),
+                         {("169.254.37.44", "mdns:peer:169.254.37.44")})
+
     def test_cable_reconnection_replaces_stale_local_address(self):
         self.manager.sync_lan_routes([self.route], now=10)
         self.manager.sync_lan_routes([], now=20)

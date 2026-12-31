@@ -42,7 +42,7 @@ Windows normally assigns DHCP or a `169.254.x.x` APIPA address to a connected ca
 
 **Allow LocalDrop through firewall…** appears only when a connected physical Ethernet adapter has IPv4. The app explains the proposed rules and asks for consent before Windows UAC. An elevated PowerShell command adds or verifies two *local* LocalDrop-managed inbound rules for the running Python executable on that adapter: UDP 5353 for mDNS and TCP 43123 (or the configured listener port), both limited to `LocalSubnet` and Public/Private profiles. The command does not enable SMB, Windows Network Discovery or ICMP, change a network profile, or touch policy-managed rules. If UAC is cancelled, transfer over existing routes remains available. **Remove LocalDrop rules…** removes only matching LocalDrop-managed rules for the current executable after a separate consent and UAC prompt. Rules persist after an app crash; the next approved setup reconciles obsolete rules for the same executable. If Python moves to a different path, use the old installation's cleanup action or remove its clearly named `LocalDrop.E02.*` rules manually. Organization policy may prevent local rules from becoming active; the setup reports that failure rather than overriding policy.
 
-The transfer badge appears after an encrypted connection and identity check succeeds. It shows **Via Ethernet**, **Via Wi-Fi LAN**, **Via Wi-Fi Direct**, or **Via LAN — Unknown interface**, based on the accepted socket's local address and Windows adapter metadata. Both sender and receiver show the method. Progress, speed and estimated time appear for both directions. Completed transfer history stores the method. `LOCALDROP_LOG_LEVEL=DEBUG` enables adapter details and tracebacks; normal `python main.py` uses INFO. For PowerShell: `$env:LOCALDROP_LOG_LEVEL = 'DEBUG'; python main.py`.
+The transfer badge appears after an encrypted connection and identity check succeeds. It shows **Via Ethernet** when the established socket has direct-link evidence, **Via LAN** for router-based, wireless, mixed, or ambiguous LAN connections, and **Via Wi-Fi Direct** for an established Wi-Fi Direct session. Physical Ethernet remains a preferred route but does not by itself determine the label. Both sender and receiver show the method. Progress, speed and estimated time appear for both directions. Completed transfer history stores the method. `LOCALDROP_LOG_LEVEL=DEBUG` enables adapter details and tracebacks; normal `python main.py` uses INFO. For PowerShell: `$env:LOCALDROP_LOG_LEVEL = 'DEBUG'; python main.py`.
 
 ### E02 manual validation on two Windows PCs
 
@@ -53,10 +53,54 @@ Use the same E02 build on both computers. These steps have **not** been run as p
 3. Repeat setup once and restart the app twice. Confirm there are exactly two managed rules for this Python executable and no duplicate names. Cancel a separate UAC prompt and confirm that existing rules and app transfers are unaffected.
 4. Leave both apps running, disconnect and reconnect Ethernet, then repeat a transfer. Enable Wi-Fi while the cable remains connected and send again. Disconnect the cable and transfer over normal Wi-Fi LAN. If Wi-Fi Direct is available, test it separately. On each side, check the badge shows the actual method after connection, including after an endpoint fallback.
 5. Transfer a large file in both directions. Check the live percentage, speed and remaining time, then compare `Get-FileHash -Algorithm SHA256 <original>` and `Get-FileHash -Algorithm SHA256 <received>`.
-6. For a recoverable unreachable-endpoint check, keep both PCs on the same Wi-Fi LAN while the cable is connected, wait until both cable and Wi-Fi peer addresses are discovered, then unplug the sender's cable and immediately select the peer. If the stale cable route remains briefly, the log should show one failed cable TCP attempt followed by the Wi-Fi endpoint and the badge should show **Via Wi-Fi LAN**. If discovery removes the cable route before the click, reconnect and retry; record that the fallback case was not exercised if timing prevents it. A TLS identity failure or failure after approval must not resend automatically.
+6. For a recoverable unreachable-endpoint check, keep both PCs on the same Wi-Fi LAN while the cable is connected, wait until both cable and Wi-Fi peer addresses are discovered, then unplug the sender's cable and immediately select the peer. If a valid Wi-Fi route remains, the badge should show **Via LAN**. A TLS identity failure or failure after approval must not resend automatically.
 7. Select **Remove LocalDrop rules…**, approve the separate prompt and UAC, and verify the `LocalDrop.E02.*` rules for this executable are gone. Compare `Get-NetIPAddress -AddressFamily IPv4`, `Get-NetConnectionProfile`, and unrelated `Get-NetFirewallRule` entries before and after setup to confirm they were not changed.
 
 Run `python -m unittest discover -s tests -v` and `python -m compileall -q secure_share tests` before the manual checks. Windows Network Discovery, SMB and ping responses are not prerequisites.
+
+## E02.2: network transition recovery
+
+The discovery monitor watches connected interfaces, IPv4 assignments, and the
+selected default route. A change makes the old interface authorization invalid
+immediately and triggers one debounced mDNS restart after the address state
+settles. If a physical cable is connected without IPv4 and no other interface
+has an address, discovery waits up to 20 seconds for DHCP or APIPA. A transfer
+request with no current LAN route waits asynchronously for fresh discovery for
+up to 35 seconds, or uses an already available Wi-Fi Direct session; waiting
+can be cancelled. Current LAN routes are recalculated
+before each connection attempt, with at most four endpoints. TLS identity and
+receiver approval failures do not trigger an automatic resend.
+
+The three current transfer labels are **Ethernet**, **LAN**, and **Wi-Fi Direct**.
+Both endpoints using APIPA on the established physical Ethernet socket is
+treated as strong direct-link evidence. Other wired connections, including
+router-based DHCP and ambiguous static addressing, display **LAN**. LocalDrop
+does not probe the topology or change the transfer protocol for a label.
+
+On **both Windows PCs**, install the current requirements and run this manual
+acceptance sequence without restarting the app between network changes:
+
+1. Start both applications with Ethernet disconnected. Connect both PCs through
+   a router, wait for the peer row, and note each adapter's IPv4 address with
+   `Get-NetIPAddress -AddressFamily IPv4`.
+2. Send several files in each direction. Confirm completed transfers and **LAN**
+   badges on both computers.
+3. Disconnect the router cable and connect the PCs directly. Immediately select
+   the previously seen peer while Windows assigns APIPA. Confirm the UI waits
+   for Ethernet, an address, or the device without attempting the old address.
+4. Cancel one waiting request. Start another, wait for fresh APIPA discovery,
+   and confirm it resumes automatically and completes with **Ethernet** badges.
+5. Repeat direct Ethernet transfers in both directions. Disconnect and reconnect
+   the cable once, then transfer again without restarting either app.
+6. Reconnect through the router. Confirm the new DHCP route appears, transfer
+   again, and check that both badges return to **LAN**.
+7. Transfer over ordinary Wi-Fi LAN, then over Wi-Fi Direct if its dependencies
+   and hardware are available. Check the badge on both sides.
+8. Leave both apps idle for at least six minutes and repeat a transfer.
+9. Send a large file. Confirm completion on both sides and compare SHA256 hashes
+   using `Get-FileHash` on each PC.
+10. Record the actual outcomes, addresses, wait times, and any retries or
+    failures. Keep firewall configuration unchanged during this regression check.
 
 ## Setup on both computers
 

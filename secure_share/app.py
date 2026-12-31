@@ -44,6 +44,7 @@ from .firewall import FirewallPlan, plan_for_adapter, run_with_consent
 from .identity import load_or_create_identity, unb64, update_display_name
 from .logging_utils import TransientNetworkFilter
 from .readiness import EthernetState, PeerState, assess
+from .route_readiness import rank_lan_routes
 from .transport_method import TransportMethod
 if sys.platform == "win32":
     from .native_radio import NativeRadio
@@ -297,6 +298,8 @@ class MainWindow(QMainWindow):
         self.send_started_at: float | None = None
         self.paths: list[Path] = []
         self.workflow_active = False
+        self._waiting_lan = False
+        self._waiting_lan_deadline = 0.0
         self.pending_radio_id: str | None = None
         self.pending_peer: DiscoveredPeer | None = None
         self.scan_pending = False
@@ -570,7 +573,7 @@ class MainWindow(QMainWindow):
             self.transport_badge.hide()
             return
         value = getattr(transport, "value", str(transport))
-        label = value if value in {item.value for item in TransportMethod} else TransportMethod.UNKNOWN_LAN.value
+        label = value if value in {item.value for item in TransportMethod} else TransportMethod.LAN.value
         wifi_direct = label == TransportMethod.WIFI_DIRECT.value
         if label == TransportMethod.ETHERNET.value:
             self._ethernet_connected_once = True
@@ -869,6 +872,10 @@ class MainWindow(QMainWindow):
             return
         self.cancel_button.setEnabled(False)
         self.status.setText("Canceling transfer…")
+        if getattr(self, "_waiting_lan", False):
+            self.reset_workflow()
+            self.status.setText("Transfer canceled.")
+            return
         network_active = self.network.cancel_active_transfer()
         if not network_active:
             self.reset_workflow()
@@ -906,27 +913,19 @@ class MainWindow(QMainWindow):
             self.workflow_active, self.send_started = True, True
             self.set_transfer_transport(None)
             self.attempt_id = uuid.uuid4().hex
-            observed = self.discovery.routes_for(peer.device_id) if self.discovery else [peer]
-            by_endpoint = {f"{route.host}:{route.port}": route
-                           for route in [peer, *(item for item in observed if item.host != peer.host)]}
-            ranked = self.store.rank_endpoints(peer.device_id, list(by_endpoint))
-            routes = [by_endpoint[endpoint] for endpoint in ranked]
-            # Prefer a discovered Ethernet route, even when Wi-Fi is online.
-            routes.sort(key=lambda route: not (getattr(route, "physical_ethernet", False)
-                                              and getattr(route, "interface_index", None) is not None))
-            routes = routes[:4]  # At most four distinct eight-second TCP attempts.
-            logger.debug("LAN routes for %s: %s", peer.device_id,
-                        [(route.host, route.local_interface, getattr(route, "interface_index", None),
-                          getattr(route, "physical_ethernet", False))
-                         for route in routes])
+            routes = self._current_lan_routes(peer.device_id)
             self.selected_endpoint = {"device_id": peer.device_id, "name": peer.display_name,
                                       "public_key": peer.public_key, "route": "lan",
                                       "supports_wifi_direct": peer.supports_wifi_direct,
-                                      "lan_routes": routes, "lan_route_index": 0}
+                                      "lan_routes": routes, "lan_route_index": 0,
+                                      "lan_attempted": set()}
             self.set_busy(True)
             self.progress.setRange(0, 0)
-            self.status.setText(f"Same network: connecting to {peer.display_name}...")
-            self._send_lan_route(routes[0])
+            if routes:
+                self.status.setText(f"Connecting to {peer.display_name}...")
+                self._send_lan_route(routes[0])
+            elif not self._try_wifi_direct_fallback():
+                self._wait_for_lan_route()
             return
         peer = self.radio_peers.get(radio_id)
         if not peer:
@@ -952,8 +951,77 @@ class MainWindow(QMainWindow):
             self.reset_workflow()
 
     def _send_lan_route(self, peer: DiscoveredPeer) -> None:
+        if self.selected_endpoint is not None:
+            self.selected_endpoint.setdefault("lan_attempted", set()).add((peer.host, peer.port))
         self.network.send_files(peer, list(self.paths), expected_public_key=peer.public_key,
                                 local_address=peer.local_interface)
+
+    def _try_wifi_direct_fallback(self) -> bool:
+        if not (self.selected_endpoint and self.radio and self.radio_ready
+                and self.selected_endpoint.get("supports_wifi_direct", False)):
+            return False
+        match = next(((radio_id, peer) for radio_id, peer in self.radio_peers.items()
+                      if peer.get("device_id") == self.selected_endpoint["device_id"]), None)
+        if not match:
+            return False
+        radio_id, peer = match
+        try:
+            self.radio.connect_wifi_direct(radio_id, self.attempt_id)
+        except RuntimeError as exc:
+            self.status.setText(f"Wi-Fi Direct fallback failed: {exc}")
+            return False
+        self.pending_radio_id = radio_id
+        self.selected_endpoint = dict(peer)
+        self.send_started = False
+        self.set_transfer_transport(None)
+        self.status.setText("LAN unavailable; trying Wi-Fi Direct...")
+        return True
+
+    def _current_lan_routes(self, device_id: str) -> list[DiscoveredPeer]:
+        observed = self.discovery.routes_for(device_id) if self.discovery else []
+        if not observed and not self.discovery:
+            peer = self.lan_peers.get(device_id)
+            observed = [peer] if peer else []
+        by_endpoint = {f"{route.host}:{route.port}": route for route in observed}
+        ranked = self.store.rank_endpoints(device_id, list(by_endpoint))
+        routes = rank_lan_routes([by_endpoint[endpoint] for endpoint in ranked])
+        logger.debug("Current LAN routes device=%s endpoints=%s", device_id,
+                     [(route.host, route.local_interface, route.interface_index) for route in routes])
+        return routes[:4]
+
+    def _wait_for_lan_route(self) -> None:
+        self._waiting_lan = True
+        self._waiting_lan_deadline = time.monotonic() + 35
+        cables = [state for state in adapter_states() if state.physical and state.interface_type == 6]
+        if cables and not any(state.connected for state in cables):
+            message = "Waiting for Ethernet connection..."
+        elif any(state.connected and not state.addresses for state in cables):
+            message = "Obtaining network address..."
+        else:
+            message = "Finding device..."
+        self.status.setText(message)
+
+    def retry_waiting_transfer(self) -> None:
+        if not getattr(self, "_waiting_lan", False) or not self.workflow_active or not self.selected_endpoint:
+            return
+        if time.monotonic() >= self._waiting_lan_deadline:
+            self.status.setText("Network is still unavailable. Check the cable and IPv4 address, then retry.")
+            self.finish_transfer(False)
+            return
+        if len(self.selected_endpoint.get("lan_attempted", set())) >= 4:
+            self.status.setText("No available LAN route after four attempts.")
+            self.finish_transfer(False)
+            return
+        routes = self._current_lan_routes(self.selected_endpoint["device_id"])
+        attempted = self.selected_endpoint.get("lan_attempted", set())
+        routes = [route for route in routes if (route.host, route.port) not in attempted]
+        if not routes:
+            return
+        self._waiting_lan = False
+        self.selected_endpoint["lan_routes"] = routes
+        self.selected_endpoint["lan_route_index"] = 0
+        self.status.setText("Connecting...")
+        self._send_lan_route(routes[0])
 
     def scan_radios(self) -> None:
         if not self.radio or not self.radio_ready or self.scan_pending or self.workflow_active or self.receiving:
@@ -1070,7 +1138,9 @@ class MainWindow(QMainWindow):
         for device_id, peer in getattr(self, "lan_peers", {}).items():
             online[device_id] = {
                 "device_id": device_id, "name": peer.display_name,
-                "detail": "Same network (LAN)", "target": f"lan:{device_id}",
+                "detail": ("Finding device (network changing)" if
+                           getattr(getattr(self, "discovery", None), "transitioning", False) is True
+                           else "Same network (LAN)"), "target": f"lan:{device_id}",
             }
             lan_ids.add(device_id)
         for radio_id, peer in sorted(self.radio_peers.items(), key=lambda entry: entry[1].get("name", "")):
@@ -1150,7 +1220,8 @@ class MainWindow(QMainWindow):
             self.discovery.prune()
             routes = [route for peer in self.lan_peers.values()
                       for route in self.discovery.routes_for(peer.device_id)]
-            self.network.sync_lan_routes(routes)
+            self.network.sync_lan_routes(rank_lan_routes(routes))
+        self.retry_waiting_transfer()
         if self.workflow_active or self.receiving:
             return
         cutoff = time.monotonic() - 60
@@ -1159,15 +1230,23 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def handle_discovery(self, peers: list[DiscoveredPeer]) -> None:
-        self.lan_peers = {peer.device_id: peer for peer in peers}
+        transitioning = self.discovery is not None and getattr(self.discovery, "transitioning", False) is True
+        if not (transitioning and not peers):
+            self.lan_peers = {peer.device_id: peer for peer in peers}
         routes = []
         for peer in peers:
             self.store.observe_peer(peer.device_id, ",".join(sorted(peer.capabilities)))
             # Discovery metadata is necessary but transfer authentication still
             # occurs through signed offers and pinned TLS.
             routes.extend(self.discovery.routes_for(peer.device_id) if self.discovery else [peer])
+        routes = rank_lan_routes(routes)
+        if transitioning:
+            current_addresses = {address for state in adapter_states() if state.connected
+                                 for address, _prefix in state.addresses}
+            self.network.invalidate_changed_lan_routes(current_addresses)
         self.network.sync_lan_routes(routes)
         self.refresh_nearby_devices()
+        self.retry_waiting_transfer()
 
     def handle_wifi_connected(self, event: dict) -> None:
         if ":" in event.get("remote_address", ""):
@@ -1319,37 +1398,41 @@ class MainWindow(QMainWindow):
                 and self.selected_endpoint.get("route") == "lan"):
             routes = self.selected_endpoint.get("lan_routes", [])
             next_index = int(self.selected_endpoint.get("lan_route_index", 0)) + 1
+            device_id = self.selected_endpoint.get("device_id")
+            if device_id and getattr(self, "discovery", None):
+                routes = self._current_lan_routes(device_id)
+                attempted = self.selected_endpoint.setdefault("lan_attempted", set())
+                routes = [route for route in routes if (route.host, route.port) not in attempted]
+                next_index = 0
+                self.selected_endpoint["lan_routes"] = routes
+            if len(self.selected_endpoint.get("lan_attempted", set())) >= 4:
+                routes = []
             if next_index < len(routes):
                 self.selected_endpoint["lan_route_index"] = next_index
-                logger.warning("LAN endpoint %s failed before offer; trying %s",
-                               routes[next_index - 1].host, routes[next_index].host)
+                logger.debug("LAN endpoint failed before offer; next=%s", routes[next_index].host)
                 self.status.setText("LAN endpoint unavailable; trying another address...")
                 self._send_lan_route(routes[next_index])
                 return
+        if getattr(result, "may_fallback", False) and self._try_wifi_direct_fallback():
+            return
         if (getattr(result, "may_fallback", False) and self.selected_endpoint
-                and self.selected_endpoint.get("route") == "lan" and self.radio and self.radio_ready):
-            match = next(((radio_id, peer) for radio_id, peer in self.radio_peers.items()
-                          if peer.get("device_id") == self.selected_endpoint["device_id"]), None)
-            if match and self.selected_endpoint.get("supports_wifi_direct", False):
-                radio_id, peer = match
-                self.pending_radio_id = radio_id
-                self.selected_endpoint = dict(peer)
-                self.send_started = False
-                self.set_transfer_transport(None)
-                self.status.setText("LAN unavailable; trying Wi-Fi Direct...")
-                try:
-                    self.radio.connect_wifi_direct(radio_id, self.attempt_id)
-                    return
-                except RuntimeError as exc:
-                    self.status.setText(f"Wi-Fi Direct fallback failed: {exc}")
+                and self.selected_endpoint.get("route") == "lan"
+                and getattr(getattr(self, "discovery", None), "transitioning", False) is True
+                and len(self.selected_endpoint.get("lan_attempted", set())) < 4):
+            self._wait_for_lan_route()
+            return
         if self.selected_endpoint and self.selected_endpoint.get("route") == "lan":
+            if getattr(result, "may_fallback", False):
+                logger.warning("LAN transfer failed after available routes device=%s: %s",
+                               self.selected_endpoint.get("device_id"), getattr(result, "message", ""))
             self._network_problem = True
             if hasattr(self, "network_setup_button"):
                 self.network_setup_button.setText("Network setup needed")
-            self.status.setText("Could not reach this device on the LAN. Check that both devices are on the same subnet and allow the app through the firewall.")
+            self.status.setText("Could not reach this device on the LAN. Check the cable, IPv4 address, and network route.")
         self.finish_transfer(False)
 
     def reset_workflow(self, reset_link: bool = True) -> None:
+        self._waiting_lan = False
         if self.scan_timer:
             self.scan_timer.stop()
         self.scan_pending = False

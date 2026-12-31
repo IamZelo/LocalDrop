@@ -3,6 +3,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import socket
+import sys
 import threading
 import time
 from dataclasses import dataclass, replace
@@ -23,6 +24,18 @@ STALE_AFTER = 180.0
 logger = logging.getLogger("secure_share.discovery")
 
 
+def _default_route_source() -> str | None:
+    """Observe the selected default route without sending traffic."""
+    candidate = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        candidate.connect(("192.0.2.1", 9))
+        return candidate.getsockname()[0]
+    except OSError:
+        return None
+    finally:
+        candidate.close()
+
+
 def _usable_ipv4(address: str, *, remote: bool = False) -> bool:
     try:
         value = ipaddress.ip_address(address.split("%", 1)[0])
@@ -40,6 +53,14 @@ def _ipv4_addresses() -> list[bytes]:
         if _usable_ipv4(address) and address not in addresses:
             addresses.append(address)
 
+    if sys.platform == "win32":
+        for state in adapter_states():
+            if state.connected:
+                for address, _prefix in state.addresses:
+                    add(address)
+        if not addresses:
+            addresses.append("127.0.0.1")
+        return [socket.inet_aton(address) for address in sorted(addresses)]
     # Put the default-route interface first. This prevents WSL, Hyper-V, VPN,
     # and hotspot adapters from becoming the preferred LAN endpoint merely
     # because their numeric address sorts first.
@@ -186,6 +207,8 @@ class Discovery:
         self.listener = _Listener(self)
         self.browser = ServiceBrowser(self.zc, SERVICE_TYPE, self.listener)
         self._network_signature = self.network_signature()
+        self.transitioning = False
+        self._transition_started = 0.0
         self.log_interfaces()
         self._pending_signature = None
         self._pending_since = 0.0
@@ -198,7 +221,7 @@ class Discovery:
         return (tuple(sorted((state.interface_index, state.interface_type, state.connected,
                               state.physical, state.addresses) for state in states
                              if state.physical or state.addresses)),
-                tuple(_ipv4_addresses()))
+                tuple(_ipv4_addresses()), _default_route_source())
 
     @staticmethod
     def log_interfaces() -> None:
@@ -223,15 +246,47 @@ class Discovery:
         signature = self.network_signature()
         current = time.monotonic() if now is None else now
         if signature == self._network_signature:
+            if getattr(self, "transitioning", False):
+                self.transitioning = False
+                if getattr(self, "info", None) is not None:
+                    try:
+                        self.refresh_registration()
+                    except OSError:
+                        logger.debug("Address advertisement restore deferred", exc_info=True)
+                with self.lock:
+                    snapshot = self._snapshot()
+                self.on_change(snapshot)
+                logger.info("Network configuration restored; discovery remains active")
             self._pending_signature = None
             return False
         if signature != self._pending_signature:
             self._pending_signature, self._pending_since = signature, current
-            logger.info("Network configuration changed; waiting for addresses to settle")
+            new_transition = not getattr(self, "transitioning", False)
+            if new_transition:
+                self._transition_started = current
+            self.transitioning = True
+            if new_transition:
+                logger.info("Network configuration changed; waiting for addresses to settle")
             logger.debug("Network configuration previous=%s pending=%s",
                          self._network_signature, signature)
             self.log_interfaces()
+            if getattr(self, "info", None) is not None:
+                try:
+                    self.refresh_registration()
+                except OSError:
+                    logger.debug("Address advertisement update deferred until discovery restart",
+                                 exc_info=True)
+            if new_transition:
+                self.on_change([])
             return False
+        states = adapter_states()
+        waiting = (any(state.physical and state.connected and state.interface_type == 6
+                       and not state.addresses for state in states)
+                   and not any(state.connected and state.addresses for state in states))
+        if waiting and current - self._transition_started < 20:
+            return False
+        if waiting:
+            logger.warning("Ethernet address still unavailable after 20 seconds; refreshing other interfaces")
         if current - self._pending_since < 2:
             return False
         with self.registration_lock:
@@ -244,7 +299,6 @@ class Discovery:
             self.generation += 1
             with self.lock:
                 self.peers.clear()
-            self.on_change([])
             self.zc = Zeroconf(ip_version=IPVersion.V4Only)
             self.info = self._registration_info(self.display_name, _ipv4_addresses())
             self.zc.register_service(self.info)
@@ -252,6 +306,9 @@ class Discovery:
             self.browser = ServiceBrowser(self.zc, SERVICE_TYPE, self.listener)
             self._network_signature = signature
             self._pending_signature = None
+            self.transitioning = False
+        self.on_change([])
+        logger.info("Discovery refreshed")
         return True
 
     def _registration_info(self, display_name: str, addresses: list[bytes]) -> ServiceInfo:

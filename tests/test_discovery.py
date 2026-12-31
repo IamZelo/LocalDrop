@@ -12,6 +12,10 @@ from secure_share.protocol import SERVICE_TYPE
 
 
 class DiscoveryTests(unittest.TestCase):
+    def test_startup_without_connected_address_does_not_advertise_stale_address(self):
+        with patch.object(discovery, "adapter_states", return_value=[]):
+            self.assertEqual(discovery._ipv4_addresses(), [socket.inet_aton("127.0.0.1")])
+
     def test_network_signature_tracks_cable_ip_and_wifi_changes(self):
         cable = AdapterState("Ethernet", 3, 6, True, True, ())
         apipa = AdapterState("Ethernet", 3, 6, True, True, (("169.254.52.43", 16),))
@@ -22,9 +26,32 @@ class DiscoveryTests(unittest.TestCase):
             signatures = [Discovery.network_signature() for _ in range(3)]
         self.assertEqual(len(set(signatures)), 3)
 
+    def test_network_signature_tracks_dhcp_apipa_and_reconnection(self):
+        dhcp = AdapterState("Ethernet", 3, 6, True, True, (("192.168.1.19", 24),))
+        apipa = AdapterState("Ethernet", 3, 6, True, True, (("169.254.52.43", 16),))
+        disconnected = AdapterState("Ethernet", 3, 6, False, True, ())
+        snapshots = [[dhcp], [disconnected], [apipa], [dhcp]]
+        with patch.object(discovery, "adapter_states", side_effect=snapshots), patch.object(
+            discovery, "_ipv4_addresses", return_value=[socket.inet_aton("127.0.0.1")]
+        ), patch.object(discovery, "_default_route_source", return_value=None):
+            signatures = [Discovery.network_signature() for _ in snapshots]
+        self.assertNotEqual(signatures[0], signatures[1])
+        self.assertNotEqual(signatures[1], signatures[2])
+        self.assertNotEqual(signatures[2], signatures[3])
+        self.assertEqual(signatures[0], signatures[3])
+
+    def test_network_signature_tracks_default_route_change(self):
+        wifi = AdapterState("Wi-Fi", 8, 71, True, True, (("192.168.1.19", 24),))
+        with patch.object(discovery, "adapter_states", return_value=[wifi]), patch.object(
+            discovery, "_ipv4_addresses", return_value=[socket.inet_aton("192.168.1.19")]
+        ), patch.object(discovery, "_default_route_source",
+                        side_effect=["192.168.1.19", None]):
+            self.assertNotEqual(Discovery.network_signature(), Discovery.network_signature())
+
     def test_ethernet_link_local_is_advertised(self):
         interface = EthernetAddress("169.254.10.2", 16, 12, "Ethernet")
-        with patch.object(discovery, "ethernet_addresses", return_value=[interface]):
+        state = AdapterState("Ethernet", 12, 6, True, True, ((interface.address, 16),))
+        with patch.object(discovery, "adapter_states", return_value=[state]):
             addresses = discovery._ipv4_addresses()
         self.assertIn(socket.inet_aton(interface.address), addresses)
 
@@ -114,11 +141,110 @@ class DiscoveryTests(unittest.TestCase):
         old_zeroconf.close.assert_called_once()
         browser.assert_called_once()
         zeroconf.assert_called_once()
-        owner.on_change.assert_called_once_with([])
+        self.assertEqual(owner.on_change.call_count, 2)
+        self.assertEqual(owner.on_change.call_args_list, [unittest.mock.call([]),
+                                                            unittest.mock.call([])])
         self.assertEqual(owner.peers, {})
         self.assertEqual(owner.generation, 1)
         owner.close()
         zeroconf.return_value.close.assert_called_once()
+
+    def test_waits_for_ipv4_but_restarts_after_bounded_timeout(self):
+        owner = object.__new__(Discovery)
+        owner.registration_lock = threading.RLock()
+        owner.lock = threading.Lock()
+        owner._stop_monitor = threading.Event()
+        owner._network_signature = ("old",)
+        owner._pending_signature = None
+        owner._pending_since = 0
+        owner.network_signature = Mock(return_value=("new",))
+        owner.browser = Mock()
+        owner.zc = Mock()
+        owner.generation = 0
+        owner.peers = {}
+        owner.on_change = Mock()
+        owner._registration_info = Mock(return_value=Mock())
+        owner.display_name = "Owner"
+        waiting = AdapterState("Ethernet", 3, 6, True, True, ())
+        with patch.object(discovery, "adapter_states", return_value=[waiting]), patch.object(
+            discovery, "Zeroconf"), patch.object(discovery, "ServiceBrowser"), patch.object(
+            discovery, "_ipv4_addresses", return_value=[socket.inet_aton("127.0.0.1")]
+        ), patch.object(owner, "log_interfaces"):
+            self.assertFalse(owner.poll_network_change(now=1))
+            self.assertTrue(owner.transitioning)
+            self.assertFalse(owner.poll_network_change(now=10))
+            self.assertTrue(owner.poll_network_change(now=22))
+            self.assertFalse(owner.transitioning)
+
+    def test_addressed_wifi_does_not_wait_for_unrelated_ethernet(self):
+        owner = object.__new__(Discovery)
+        owner.registration_lock = threading.RLock()
+        owner.lock = threading.Lock()
+        owner._stop_monitor = threading.Event()
+        owner._network_signature = ("old",)
+        owner._pending_signature = None
+        owner._pending_since = 0
+        owner.network_signature = Mock(return_value=("new",))
+        owner.browser = Mock()
+        owner.zc = Mock()
+        owner.generation = 0
+        owner.peers = {}
+        owner.on_change = Mock()
+        owner._registration_info = Mock(return_value=Mock())
+        owner.display_name = "Owner"
+        cable = AdapterState("Ethernet", 3, 6, True, True, ())
+        wifi = AdapterState("Wi-Fi", 8, 71, True, True, (("192.168.1.19", 24),))
+        with patch.object(discovery, "adapter_states", return_value=[cable, wifi]), patch.object(
+            discovery, "Zeroconf") as zeroconf, patch.object(discovery, "ServiceBrowser"), patch.object(
+            discovery, "_ipv4_addresses", return_value=[socket.inet_aton("192.168.1.19")]
+        ), patch.object(owner, "log_interfaces"):
+            self.assertFalse(owner.poll_network_change(now=1))
+            self.assertTrue(owner.poll_network_change(now=4))
+        zeroconf.assert_called_once()
+
+    def test_rapid_changes_debounce_to_one_restart(self):
+        owner = object.__new__(Discovery)
+        owner.registration_lock = threading.RLock()
+        owner.lock = threading.Lock()
+        owner._stop_monitor = threading.Event()
+        owner._network_signature = ("old",)
+        owner._pending_signature = None
+        owner._pending_since = 0
+        owner.network_signature = Mock(side_effect=[("new1",), ("new2",), ("new2",), ("new2",)])
+        owner.browser = Mock()
+        owner.zc = Mock()
+        owner.generation = 0
+        owner.peers = {}
+        owner.on_change = Mock()
+        owner._registration_info = Mock(return_value=Mock())
+        owner.display_name = "Owner"
+        with patch.object(discovery, "adapter_states", return_value=[]), patch.object(
+            discovery, "Zeroconf") as zeroconf, patch.object(discovery, "ServiceBrowser"), patch.object(
+            discovery, "_ipv4_addresses", return_value=[socket.inet_aton("169.254.1.2")]
+        ), patch.object(owner, "log_interfaces"):
+            self.assertFalse(owner.poll_network_change(now=1))
+            self.assertFalse(owner.poll_network_change(now=2))
+            self.assertFalse(owner.poll_network_change(now=3))
+            self.assertTrue(owner.poll_network_change(now=5))
+        zeroconf.assert_called_once()
+        self.assertEqual(owner.on_change.call_count, 2)
+
+    def test_reverted_change_clears_transition_without_restart(self):
+        owner = object.__new__(Discovery)
+        owner._network_signature = ("old",)
+        owner._pending_signature = None
+        owner._pending_since = 0
+        owner.network_signature = Mock(side_effect=[("new",), ("old",)])
+        owner.lock = threading.Lock()
+        owner.peers = {}
+        owner.on_change = Mock()
+        owner.log_interfaces = Mock()
+        with patch.object(discovery, "adapter_states", return_value=[]):
+            self.assertFalse(owner.poll_network_change(now=1))
+            self.assertTrue(owner.transitioning)
+            self.assertFalse(owner.poll_network_change(now=2))
+        self.assertFalse(owner.transitioning)
+        self.assertEqual(owner.on_change.call_count, 2)
 
 
 if __name__ == "__main__":

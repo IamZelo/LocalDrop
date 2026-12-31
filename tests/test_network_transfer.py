@@ -194,7 +194,7 @@ class NetworkTransferTests(unittest.TestCase):
         raw.getsockname.return_value = ("192.168.1.2", 63151)
         with patch.object(network, "recv_frame", return_value=("json", {"type": "offer"})):
             manager._handle_client(raw, ("192.168.1.4", 52000))
-        manager.callbacks.route_started.assert_called_once_with(network.TransportMethod.UNKNOWN_LAN)
+        manager.callbacks.route_started.assert_called_once_with(network.TransportMethod.LAN)
 
     def test_progress_tracker_reports_speed_eta_and_file_completion(self):
         updates = []

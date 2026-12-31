@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, AsyncMock
 from radio_test_support import load
 
@@ -29,6 +30,15 @@ class WinRTRadioTests(unittest.IsolatedAsyncioTestCase):
     def test_required_winrt_projections_cover_buffer_and_async_types(self):
         self.assertIn("winrt.windows.storage.streams", radio_module.REQUIRED_MODULES)
         self.assertIn("winrt.windows.foundation", radio_module.REQUIRED_MODULES)
+
+    def test_windows_requirements_install_all_checked_projections(self):
+        requirements = (Path(__file__).resolve().parents[1] / "requirements.txt").read_text().lower()
+        for module in radio_module.REQUIRED_MODULES:
+            if module == "winrt.runtime":
+                package = "winrt-runtime"
+            else:
+                package = module.replace("winrt.windows.", "winrt-windows.")
+            self.assertIn(package, requirements)
 
     def test_startup_required_for_scanning(self):
         radio = radio_module.PythonWinRTRadio("device", 43123, Mock())

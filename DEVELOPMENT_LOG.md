@@ -59,3 +59,42 @@ Automated validation on the current Python 3.14.5 Windows host: 108 unittest
 tests passed; `python -m compileall -q secure_share tests` passed. Python 3.12
 is not installed on this host. No physical two-computer recheck or firewall
 change was performed in this development pass.
+
+## E02.2 — network transitions and transport topology
+
+- The discovery monitor now observes connected adapter addresses and the
+  selected default route. On a detected change it announces a transition,
+  invalidates LAN authorizations tied to disappeared local addresses, and
+  debounces one mDNS restart. A connected physical Ethernet adapter with no
+  IPv4 is allowed up to 20 seconds for DHCP or APIPA when no other interface
+  has an address. Only connected addresses are advertised on Windows.
+- LAN candidates are rebuilt from current discovery before a send and after
+  each pre-offer TCP failure. The route check asks the kernel for its chosen
+  source address without sending a packet, requires a compatible local subnet,
+  prefers a physical Ethernet route when the peer advertises one, and retains
+  reachable virtual interfaces. TCP attempts remain bounded to four. A request
+  with no usable route waits on the Qt event loop for up to 35 seconds and can
+  be cancelled; an available Wi-Fi Direct route can be used immediately, and
+  a newly discovered LAN route resumes a waiting transfer automatically. Active
+  accepted transfers are not restarted.
+- Established sockets now use three user-facing labels: Ethernet for a
+  physical Ethernet APIPA pair or explicit application-managed direct state,
+  LAN for router-based, wireless, mixed, or ambiguous LAN, and Wi-Fi Direct for
+  an explicit radio session. Current code does not configure direct static
+  addressing, so an ambiguous static cable connection is labeled LAN. Both
+  directions classify from the established socket, and transfer history keeps
+  the resulting label. Detailed route and interface evidence stays at DEBUG.
+- Pre-offer TCP candidate failures are DEBUG details while recovery remains
+  possible; the GUI reports a final failure after available routes are spent.
+  WinRT `Storage.Streams` and `Foundation` remain declared for Windows, and
+  dependency checks report the complete missing module list at startup. No
+  firewall code or secure transfer protocol was changed.
+
+Automated regression tests cover route ranking, stale endpoint rejection,
+startup without connectivity, delayed IPv4, rapid network changes, waiting and
+cancelled transfers, refreshed fallback, authorization preservation, and the
+three labels. The current Windows Python 3.14.5 host passed 130 unittest tests,
+`python -m compileall -q secure_share tests`, and `pip check` in `.venv`;
+`missing_modules()` returned an empty list. Python 3.12 and two-computer
+physical acceptance remain to be checked on the separate PC. No physical
+transfer or firewall change was performed in this development pass.
