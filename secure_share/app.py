@@ -388,6 +388,7 @@ class MainWindow(QMainWindow):
         self._panel_mode = "idle"
         self._notification_key = None
         self._dismissed_notification = None
+        self._radio_warning_dismissed = False
         self._receive_info: dict = {}
         self._receive_started_at: float | None = None
         self._final_folder: str | None = None
@@ -1803,20 +1804,26 @@ class MainWindow(QMainWindow):
         else:
             self.status.setText("Discovery active. No devices found.")
         if hasattr(self, "notification_area"):
+            radio_unavailable = self.radio_status.text() == "Wi-Fi Direct unavailable"
+            if not radio_unavailable:
+                self._radio_warning_dismissed = False
             if network_problem:
                 self._set_notification("network", "Connection failed. Check your network settings.")
             elif transitioning:
                 self._set_notification("transition", "Waiting for the network connection to recover.")
             elif self.discovery is None:
                 self._set_notification("discovery", "Nearby discovery is unavailable or starting.")
-            elif self.radio_status.text() == "Wi-Fi Direct unavailable":
+            elif radio_unavailable and not self._radio_warning_dismissed:
                 self._set_notification("radio", "Wi-Fi Direct is unavailable. LAN may still work.")
             elif self.identity.fallback_storage:
                 self._set_notification("keychain", "System keychain unavailable. Identity keys use local file permissions.")
+            elif radio_unavailable and self._radio_warning_dismissed:
+                pass
             else:
                 self._clear_notification()
             if getattr(self, "_panel_mode", "idle") == "idle":
-                needs_attention = bool(self._notification_key or self._dismissed_notification)
+                needs_attention = bool(self._notification_key or
+                                       self._dismissed_notification not in (None, "radio"))
                 self.transport_badge.setText("Needs attention" if needs_attention else "Ready")
                 self.transport_badge.setStyleSheet(
                     "color: #fbbf24; font-size: 11px;" if needs_attention else
@@ -1993,9 +2000,14 @@ class MainWindow(QMainWindow):
         self.notification_area.hide()
 
     def dismiss_notification(self) -> None:
+        dismissed = self._notification_key
+        if dismissed == "radio":
+            self._radio_warning_dismissed = True
         self._dismissed_notification = self._notification_key
         self._notification_key = None
         self.notification_area.hide()
+        if dismissed == "radio":
+            self._update_network_status(bool(self.discovery and self.discovery.transitioning))
 
     def clear_completed_transfer(self) -> None:
         if self.workflow_active or self.receiving:

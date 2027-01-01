@@ -723,6 +723,33 @@ class WorkflowTests(unittest.TestCase):
             self.window._set_notification("network", "Check the connection")
             self.assertEqual(self.window.notification_area.show.call_count, 2)
 
+    def test_dismissing_wifi_warning_sets_ready_until_radio_recovers(self):
+        w = self.window
+        for name in ("notification_area", "notification_label", "notification_icon", "notification_action"):
+            setattr(w, name, Mock())
+        w.workflow_active = False
+        w.receiving = False
+        w.discovery = Mock(transitioning=False)
+        w.identity.fallback_storage = False
+        w._network_problem = False
+        w._panel_mode = "idle"
+        w._notification_key = None
+        w._dismissed_notification = None
+        w._radio_warning_dismissed = False
+        w.radio_status.text.return_value = "Wi-Fi Direct unavailable"
+        with patch.object(app, "MaterialIcon"):
+            w._update_network_status(False)
+            w.transport_badge.setText.assert_called_with("Needs attention")
+            w.dismiss_notification()
+            w.transport_badge.setText.assert_called_with("Ready")
+            w._update_network_status(False)
+            self.assertEqual(w.notification_area.show.call_count, 1)
+            w.radio_status.text.return_value = "Wi-Fi Direct ready"
+            w._update_network_status(False)
+            w.radio_status.text.return_value = "Wi-Fi Direct unavailable"
+            w._update_network_status(False)
+            self.assertEqual(w.notification_area.show.call_count, 2)
+
     def test_successful_send_keeps_details_without_popup(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "report.pdf"
