@@ -302,3 +302,18 @@ identity after their dialogs return.
 An offscreen Qt regression check rebuilds real list items during a nested
 event loop and covers selection, dismissal, disappearance and blocking.
 All 184 unit tests and compileall passed.
+
+### Choose a destination for incoming transfers
+
+Manual approval starts at the existing Downloads location and offers a folder
+picker for the current transfer. Cancelling Browse keeps the current path.
+Accept checks the directory in a worker using the receiver's guarded path and
+temporary-file operations, and reports unavailable paths, insufficient space,
+or write failures in the dialog. The receiver still checks the destination at
+write time. Auto-accepted transfers keep their existing per-device destination.
+The completed transfer opens the location reported by the receiver, including
+the created container for a folder transfer.
+
+Regression coverage exercises a missing destination, retrying with a different
+folder, picker cancellation, insufficient space, denied writes, unsafe links,
+and the completed transfer's folder action. All 186 tests and compileall passed.

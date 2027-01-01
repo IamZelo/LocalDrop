@@ -2,6 +2,7 @@
 
 import errno
 import os
+import shutil
 import stat
 import sys
 import uuid
@@ -137,6 +138,16 @@ def guarded_directory(path: Path, *, create: bool = False) -> Iterator[Directory
         for name in path.parts[1:]:
             directory = handles.enter_context(directory.child(name, create=create))
         yield directory
+
+
+def validate_receive_destination(path: Path, required_bytes: int, *, create: bool = False) -> None:
+    """Check the same guarded directory and temporary-file access used by the receiver."""
+    with guarded_directory(path, create=create) as destination:
+        if required_bytes > shutil.disk_usage(destination.path).free:
+            raise ValueError("There is not enough free space in this folder.")
+        # Leaving the context without publishing removes the probe file.
+        with destination.partial_file(".lss-write-check"):
+            pass
 
 
 @contextmanager

@@ -9,6 +9,83 @@ import unittest
 
 
 class WidgetLifecycleTests(unittest.TestCase):
+    def test_manual_receive_picker_retries_validation_and_preserves_selection(self):
+        script = textwrap.dedent("""
+            import tempfile
+            from concurrent.futures import ThreadPoolExecutor
+            from pathlib import Path
+            from unittest.mock import patch
+            from PySide6.QtCore import QTimer
+            from PySide6.QtWidgets import QApplication, QCheckBox, QLabel, QLineEdit, QMainWindow, QPushButton
+            from secure_share import app
+
+            application = QApplication([])
+            window = app.MainWindow.__new__(app.MainWindow)
+            QMainWindow.__init__(window)
+            window.workflow_active = window._closing = False
+            window.receiving = True
+            window._receive_transfer_id = 'incoming'
+            window._receive_info = {'files': ('notes.txt',)}
+            request = app.Request(({'name': 'Laptop', 'transfer_id': 'incoming'}, [{'size': 5}]))
+
+            with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary, ThreadPoolExecutor(1) as pool:
+                root = Path(temporary)
+                default, missing, selected = (root / name for name in ('Downloads', 'Missing', 'Selected'))
+                selected.mkdir()
+                window._selection_pool = pool
+                observed = []
+                errors = []
+
+                def button(dialog, prefix):
+                    return next(b for b in dialog.findChildren(QPushButton) if b.text().startswith(prefix))
+
+                def try_missing():
+                    dialog = application.activeModalWidget()
+                    observed.append(dialog.findChild(QLineEdit).text())
+                    button(dialog, 'Browse').click()
+                    button(dialog, 'Accept').click()
+
+                def retry():
+                    dialog = application.activeModalWidget()
+                    if dialog is None or not button(dialog, 'Accept').isEnabled():
+                        return
+                    retry_timer.stop()
+                    errors.extend(label.text() for label in dialog.findChildren(QLabel) if label.isVisible())
+                    assert not request.event.is_set()
+                    button(dialog, 'Browse').click()
+                    button(dialog, 'Browse').click()
+                    observed.append(dialog.findChild(QLineEdit).text())
+                    dialog.findChild(QCheckBox).setChecked(True)
+                    button(dialog, 'Accept').click()
+
+                with (
+                    patch.object(app, '_downloads_directory', return_value=default),
+                    patch.object(app.QFileDialog, 'getExistingDirectory',
+                                 side_effect=[str(missing), str(selected), '']) as picker,
+                ):
+                    retry_timer = QTimer()
+                    retry_timer.timeout.connect(retry)
+                    QTimer.singleShot(0, try_missing)
+                    retry_timer.start(150)
+                    window.confirm_transfer(request)
+                    retry_timer.stop()
+                    assert [call.args[-1] for call in picker.call_args_list] == [
+                        str(default), str(missing), str(selected)]
+                assert observed == [str(default), str(selected)]
+                assert any(message.startswith('Cannot save here.') for message in errors), errors
+                assert request.event.is_set()
+                assert request.result == app.TransferApproval(str(selected), True)
+                assert not default.exists() and not missing.exists()
+                assert not list(selected.iterdir())
+        """)
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=Path(__file__).resolve().parents[1],
+            env={**os.environ, "QT_QPA_PLATFORM": "offscreen"},
+            capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_device_menu_survives_list_rebuild_during_selection_and_dismissal(self):
         script = textwrap.dedent("""
             from types import SimpleNamespace
@@ -330,6 +407,9 @@ class WidgetLifecycleTests(unittest.TestCase):
                 assert window.receive_file_label.geometry().center().y() == window.dismiss_button.geometry().center().y()
                 assert window.final_state_label.geometry().center().y() == window.open_folder_button.geometry().center().y()
                 assert 'Completed' in window.final_state_label.text()
+                with patch.object(app.QDesktopServices, 'openUrl') as open_url:
+                    QTest.mouseClick(window.open_folder_button, Qt.LeftButton)
+                    open_url.assert_called_once_with(QUrl.fromLocalFile(directory))
             window.hide()
         """)
         result = subprocess.run(

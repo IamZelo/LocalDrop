@@ -18,10 +18,12 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication,
+    QDialog,
     QFileDialog,
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
@@ -56,7 +58,7 @@ if sys.platform == "win32":
 from .network import InteractionCallbacks, NetworkManager, TransferApproval
 from .protocol import FOLDER_CAPABILITY
 from .storage import LocalStore
-from .transfer_paths import Selection, scan_sources
+from .transfer_paths import Selection, scan_sources, validate_receive_destination
 
 logger = logging.getLogger("secure_share.app")
 DEVICE_DATA_ROLE = Qt.UserRole
@@ -134,6 +136,11 @@ def _local_paths(data: QMimeData | None) -> list[Path]:
     return [Path(url.toLocalFile()) for url in data.urls() if url.isLocalFile()]
 
 
+def _downloads_directory() -> Path:
+    downloads = QStandardPaths.writableLocation(QStandardPaths.DownloadLocation)
+    return Path(downloads) if downloads else Path.home() / "Downloads"
+
+
 class DropList(QListWidget):
     files_dropped = Signal(object)
     browse_requested = Signal()
@@ -152,7 +159,7 @@ class DropList(QListWidget):
         self.setStyleSheet(
             "QListWidget#dropZone { background-color: palette(base); border: 2px dashed #8a8f98; border-radius: 10px; }"
             "QListWidget#dropZone:enabled:hover, QListWidget#dropZone:focus "
-            "{ border-color: palette(highlight); }"
+            "{ border-color: #3b82f6; }"
         )
         self.placeholder = QWidget(self)
         placeholder_layout = QVBoxLayout(self.placeholder)
@@ -2125,27 +2132,113 @@ class MainWindow(QMainWindow):
         if len(roots) > 12:
             descriptions += f"\n…and {len(roots) - 12} more"
         count = len(files)
-        total = _readable_size(sum(int(item["size"]) for item in files))
-        dialog = QMessageBox(self)
+        required_bytes = sum(int(item["size"]) for item in files)
+        total = _readable_size(required_bytes)
+        dialog = QDialog(self)
         dialog.setWindowTitle("Incoming files")
-        dialog.setIcon(QMessageBox.Question)
-        dialog.setTextFormat(Qt.PlainText)
-        dialog.setText(
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(8)
+        summary = QLabel(
             f"{peer['name']} wants to send:\n\n{descriptions}\n\n"
-            f"{count} {'file' if count == 1 else 'files'} · {total}\nSave to Downloads?"
+            f"{count} {'file' if count == 1 else 'files'} · {total}"
         )
-        accept_button = dialog.addButton("Accept", QMessageBox.AcceptRole)
-        dialog.addButton("Deny", QMessageBox.RejectRole)
+        summary.setTextFormat(Qt.PlainText)
+        summary.setWordWrap(True)
+        layout.addWidget(summary)
+
+        destination = _downloads_directory()
+        create_destination = True  # Preserve creation of the default Downloads folder if needed.
+        destination_field = QLineEdit(str(destination))
+        destination_field.setReadOnly(True)
+        destination_field.setToolTip(str(destination))
+        destination_label = QLabel("Save to")
+        destination_label.setBuddy(destination_field)
+        browse = QPushButton("Browse…")
+        destination_row = QHBoxLayout()
+        destination_row.addWidget(destination_label)
+        destination_row.addWidget(destination_field, 1)
+        destination_row.addWidget(browse)
+        layout.addLayout(destination_row)
+
+        validation_message = QLabel()
+        validation_message.setTextFormat(Qt.PlainText)
+        validation_message.setWordWrap(True)
+        validation_message.hide()
+        layout.addWidget(validation_message)
         always_accept = QCheckBox("Always accept files from this device")
-        always_accept.setChecked(False)
-        dialog.setCheckBox(always_accept)
+        layout.addWidget(always_accept)
+        actions = QHBoxLayout()
+        actions.addStretch()
+        deny = QPushButton("Deny")
+        accept = QPushButton("Accept")
+        deny.setDefault(True)
+        actions.addWidget(deny)
+        actions.addWidget(accept)
+        layout.addLayout(actions)
+
+        validation = None
+
+        def request_active() -> bool:
+            return (not self._closing and not request.event.is_set()
+                    and self._matches_transfer("receive", peer["transfer_id"]))
+
+        def choose_destination() -> None:
+            nonlocal destination, create_destination
+            folder = QFileDialog.getExistingDirectory(dialog, "Save incoming files to", str(destination))
+            if folder and request_active() and dialog.isVisible():
+                destination = Path(folder)
+                create_destination = False
+                destination_field.setText(str(destination))
+                destination_field.setToolTip(str(destination))
+                validation_message.hide()
+
+        def check_destination() -> None:
+            nonlocal validation
+            if validation is not None or not request_active():
+                return
+            browse.setEnabled(False)
+            accept.setEnabled(False)
+            validation_message.setText("Checking destination…")
+            validation_message.show()
+            validation = self._selection_pool.submit(
+                validate_receive_destination, destination, required_bytes, create=create_destination
+            )
+
+        def update_validation() -> None:
+            nonlocal validation
+            if not request_active():
+                dialog.reject()
+                return
+            if validation is None or not validation.done():
+                return
+            try:
+                validation.result()
+            except (OSError, ValueError) as exc:
+                validation_message.setText(f"Cannot save here. {exc}")
+                browse.setEnabled(True)
+                accept.setEnabled(True)
+                validation = None
+            else:
+                dialog.accept()
+
+        browse.clicked.connect(choose_destination)
+        accept.clicked.connect(check_destination)
+        deny.clicked.connect(dialog.reject)
+        timer = QTimer(dialog)
+        timer.setInterval(100)
+        timer.timeout.connect(update_validation)
+        timer.start()
         QTimer.singleShot(300000, dialog.reject)
+        dialog.resize(460, dialog.sizeHint().height())
         dialog.exec()
-        if dialog.clickedButton() is accept_button and not request.event.is_set():
-            downloads = QStandardPaths.writableLocation(QStandardPaths.DownloadLocation)
-            destination = Path(downloads) if downloads else Path.home() / "Downloads"
+        timer.stop()
+        if validation is not None:
+            validation.cancel()
+        if dialog.result() == QDialog.Accepted and request_active():
             request.result = TransferApproval(str(destination), always_accept.isChecked())
         request.event.set()
+        dialog.deleteLater()
 
     @Slot(object)
     def update_progress(self, progress) -> None:
@@ -2205,9 +2298,7 @@ class MainWindow(QMainWindow):
         self.receive_details.show()
 
     def open_downloads(self) -> None:
-        downloads = QStandardPaths.writableLocation(QStandardPaths.DownloadLocation)
-        destination = Path(downloads) if downloads else Path.home() / "Downloads"
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(destination)))
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(_downloads_directory())))
 
     def _record_session_transfer(self, direction: str, transfer_id: str, count: int) -> bool:
         if not transfer_id:

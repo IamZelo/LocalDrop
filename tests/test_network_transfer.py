@@ -11,7 +11,7 @@ import uuid
 from pathlib import Path
 from unittest.mock import ANY, Mock, call, patch
 from radio_test_support import Peer, load
-from secure_share.transfer_paths import Directory, SourceFile
+from secure_share.transfer_paths import Directory, SourceFile, validate_receive_destination
 
 network = load("network")
 
@@ -30,6 +30,18 @@ class DeferredThread:
         pass
 
 class NetworkTransferTests(unittest.TestCase):
+    def test_receive_destination_preflight_checks_space_and_write_access(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            destination = Path(directory)
+            with patch("secure_share.transfer_paths.shutil.disk_usage", return_value=Mock(free=4)):
+                with self.assertRaisesRegex(ValueError, "free space"):
+                    validate_receive_destination(destination, 5)
+            with patch.object(Directory, "partial_file", side_effect=PermissionError("Write denied")):
+                with self.assertRaisesRegex(PermissionError, "Write denied"):
+                    validate_receive_destination(destination, 5)
+            validate_receive_destination(destination, 5)
+            self.assertEqual(list(destination.iterdir()), [])
+
     def test_stable_listener_port_can_be_configured(self):
         with patch.dict(network.os.environ, {}, clear=True):
             self.assertEqual(network.listener_port(), 43123)
@@ -604,6 +616,8 @@ class NetworkTransferTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "links"):
                 with network.guarded_directory(link, create=True):
                     self.fail("a symlink cannot be used as an approved destination")
+            with self.assertRaisesRegex(ValueError, "links"):
+                validate_receive_destination(link, 0)
 
     def test_destination_collision_after_partial_creation_cannot_overwrite(self):
         with tempfile.TemporaryDirectory() as directory:

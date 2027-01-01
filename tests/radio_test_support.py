@@ -50,7 +50,7 @@ def load(name):
             QDesktopServices=Mock(), QKeySequence=Mock(), QShortcut=Mock(),
             QCloseEvent=object, QDragEnterEvent=object, QDropEvent=object)
         widgets = module("PySide6.QtWidgets", **{key: type(key, (), {}) for key in
-            ("QApplication", "QFileDialog", "QHBoxLayout", "QLabel", "QListWidget", "QListWidgetItem",
+            ("QApplication", "QDialog", "QFileDialog", "QHBoxLayout", "QLabel", "QLineEdit", "QListWidget", "QListWidgetItem",
              "QMainWindow", "QMessageBox", "QProgressBar", "QPushButton", "QVBoxLayout", "QWidget",
              "QCheckBox", "QInputDialog", "QMenu", "QStyle", "QToolButton", "QSizePolicy")})
         widgets.QSizePolicy.Ignored = 0
