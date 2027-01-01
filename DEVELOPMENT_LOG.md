@@ -276,3 +276,29 @@ Ethernet and LAN, including an older client paired with the updated client.
 Check Explorer mixed drag-and-drop, the native picker, receiver approval and
 cancellation, the opened destination folder and Windows display scaling.
 Python 3.12 and redirected or non-NTFS Downloads locations also need a pass.
+
+### Mixed selection and transfer status follow-up
+
+Click, Enter or Space on the drop area now opens File Explorer. Select files
+and folders together there and drag them into the app, or copy them and press
+Ctrl+V in the app. Both actions share the existing staging list and background
+scanner. The receiver keeps the activity on Transferring across file boundaries and shows
+Verifying at the final file's integrity check. Each file still passes its own
+checksum before publication. Live statistics keep their row when speed or ETA
+is temporarily unavailable.
+
+All 182 unit tests and compileall passed. The offscreen Qt check covers
+click and keyboard activation of the folder launch, mixed clipboard paths,
+and stable status placement.
+
+### Device context menu during discovery refresh
+
+Discovery can rebuild the nearby device list while Qt is running a context
+menu. The menu now releases the list item before opening and uses the saved
+device ID to look up current trust when an action is chosen. Rename and Revoke
+trust still work for saved offline devices. Both actions recheck trust and
+identity after their dialogs return.
+
+An offscreen Qt regression check rebuilds real list items during a nested
+event loop and covers selection, dismissal, disappearance and blocking.
+All 184 unit tests and compileall passed.

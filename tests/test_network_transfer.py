@@ -469,7 +469,7 @@ class NetworkTransferTests(unittest.TestCase):
             destination = root / "downloads"
             (destination / "received files").mkdir(parents=True)
             (destination / "received files" / "keep.txt").write_bytes(b"untouched")
-            result, completion, _ = self._exchange([alpha, beta, loose, alpha / "left", loose], destination)
+            result, completion, receiver = self._exchange([alpha, beta, loose, alpha / "left", loose], destination)
             received = Path(completion.destination)
             self.assertEqual(received.name, "Received files (1)")
             self.assertTrue((received / "Alpha" / "left" / "empty").is_dir())
@@ -481,6 +481,8 @@ class NetworkTransferTests(unittest.TestCase):
                          (len(payloads), total, total))
         self.assertEqual(result.transferred_bytes, total)
         self.assertEqual(set(result.files), {"Alpha", "Beta", "Loose.txt"})
+        phases = [item.args[0].phase.name for item in receiver.callbacks.activity.call_args_list]
+        self.assertEqual(phases, ["APPROVAL", "STREAM", "VERIFY"])
 
     def test_legacy_peer_never_receives_folder_offer_or_data(self):
         with tempfile.TemporaryDirectory() as directory:

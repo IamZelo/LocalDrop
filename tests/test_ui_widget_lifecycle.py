@@ -9,7 +9,137 @@ import unittest
 
 
 class WidgetLifecycleTests(unittest.TestCase):
-    def test_drop_zone_folder_picker_and_transfer_panel_layout(self):
+    def test_device_menu_survives_list_rebuild_during_selection_and_dismissal(self):
+        script = textwrap.dedent("""
+            from types import SimpleNamespace
+            from unittest.mock import Mock, patch
+            from PySide6.QtCore import QEventLoop, QTimer
+            from PySide6.QtWidgets import QApplication, QLabel, QListWidget, QMainWindow
+            from secure_share import app
+
+            application = QApplication([])
+            window = app.MainWindow.__new__(app.MainWindow)
+            QMainWindow.__init__(window)
+            window.devices = QListWidget()
+            window.setCentralWidget(window.devices)
+            window.device_instruction = QLabel()
+            window.status = QLabel()
+            window.paths = []
+            window._selection_pending = window._closing = False
+            window.radio_peers = {}
+            window.store = Mock()
+            saved = {'device_id': 'saved', 'name': 'Saved', 'public_key': 'saved-key'}
+            other = {'device_id': 'other', 'name': 'Other', 'public_key': 'other-key'}
+            peers = {}
+            window.store.peers.side_effect = lambda: [p for p in peers.values() if not p.get('blocked')]
+            window.store.peer.side_effect = lambda device_id: peers.get(device_id)
+            window.show()
+
+            def make_menu(parent):
+                menu = Mock()
+                rename_action, revoke_action = object(), object()
+                menu.addAction.side_effect = [rename_action, revoke_action]
+
+                def exec_menu(position):
+                    loop = QEventLoop()
+
+                    def refresh():
+                        try:
+                            window.lan_peers.clear()
+                            if scenario == 'disappeared':
+                                peers.pop('saved')
+                            elif scenario == 'offline':
+                                peers['saved'] = {**saved, 'name': 'Updated name'}
+                            window.refresh_nearby_devices()
+                        finally:
+                            loop.quit()
+
+                    QTimer.singleShot(0, refresh)
+                    loop.exec()
+                    return {'dismissed': None, 'disappeared': revoke_action}.get(scenario, rename_action)
+
+                menu.exec.side_effect = exec_menu
+                return menu
+
+            def rename_dialog(*args, **kwargs):
+                if scenario == 'blocked':
+                    peers['saved'] = {**saved, 'blocked': True}
+                    window.refresh_nearby_devices()
+                return 'New alias', True
+
+            with (
+                patch.object(app, 'QMenu', side_effect=make_menu),
+                patch.object(app.QInputDialog, 'getText', side_effect=rename_dialog) as rename,
+                patch.object(app.QMessageBox, 'question') as revoke,
+            ):
+                for scenario in ('offline', 'dismissed', 'disappeared', 'blocked'):
+                    window.store.reset_mock()
+                    rename.reset_mock()
+                    peers.update(saved=saved, other=other)
+                    window.lan_peers = {'saved': SimpleNamespace(display_name='Saved')}
+                    window.refresh_nearby_devices()
+                    window.devices.doItemsLayout()
+                    assert window.devices.item(0).data(app.DEVICE_ID_ROLE) == 'saved'
+                    window.show_device_menu(window.devices.visualItemRect(window.devices.item(0)).center())
+                    assert window.devices.item(0).data(app.DEVICE_ID_ROLE) == 'other', scenario
+                    if scenario == 'offline':
+                        assert rename.call_args.kwargs['text'] == 'Updated name'
+                        window.store.rename_peer.assert_called_once_with('saved', 'New alias')
+                    else:
+                        window.store.rename_peer.assert_not_called()
+                        if scenario != 'blocked':
+                            rename.assert_not_called()
+                    window.store.revoke_trust.assert_not_called()
+                revoke.assert_not_called()
+        """)
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=Path(__file__).resolve().parents[1],
+            env={**os.environ, "QT_QPA_PLATFORM": "offscreen"},
+            capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_saved_devices_are_present_before_first_paint(self):
+        script = textwrap.dedent("""
+            from types import SimpleNamespace
+            from unittest.mock import Mock, patch
+            from PySide6.QtWidgets import QApplication
+            from secure_share import app
+
+            application = QApplication([])
+            identity = SimpleNamespace(device_id='local', display_name='Local', fallback_storage=False)
+            store = Mock()
+            store.peers.return_value = [
+                {'device_id': 'saved', 'name': 'Laptop', 'alias': None},
+            ]
+            with (
+                patch.object(app, 'load_or_create_identity', return_value=identity),
+                patch.object(app, 'LocalStore', return_value=store),
+                patch.object(app, 'NetworkManager'),
+                patch.object(app.MainWindow, '_start_discovery'),
+                patch.object(app.MainWindow, '_load_radio'),
+            ):
+                window = app.MainWindow()
+                assert window.devices.count() == 1
+                item = window.devices.item(0)
+                assert item.data(app.DEVICE_ID_ROLE) == 'saved'
+                assert item.data(app.DEVICE_ONLINE_ROLE) is False
+                window._discovery_start_thread.join()
+                if hasattr(window, '_radio_load_thread'):
+                    window._radio_load_thread.join()
+                window._verification_pool.shutdown()
+                window._selection_pool.shutdown()
+        """)
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=Path(__file__).resolve().parents[1],
+            env={**os.environ, "QT_QPA_PLATFORM": "offscreen"},
+            capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_pickers_and_mixed_inputs_share_the_transfer_selection(self):
         script = textwrap.dedent("""
             import tempfile
             import threading
@@ -18,7 +148,10 @@ class WidgetLifecycleTests(unittest.TestCase):
             from pathlib import Path
             from types import SimpleNamespace
             from unittest.mock import patch
-            from PySide6.QtWidgets import QApplication, QFileDialog, QMainWindow
+            from PySide6.QtCore import QMimeData, QPoint, QPointF, QTimer, QUrl, Qt
+            from PySide6.QtGui import QDragEnterEvent, QDropEvent
+            from PySide6.QtTest import QTest
+            from PySide6.QtWidgets import QApplication, QMainWindow
             from secure_share import app
 
             application = QApplication([])
@@ -33,33 +166,136 @@ class WidgetLifecycleTests(unittest.TestCase):
             window._selection_stop = threading.Event()
             window._closing = window.workflow_active = window.receiving = False
             window._receive_info = {}
+            window.selected_endpoint = None
             window._notification_key = window._dismissed_notification = None
             window.refresh_in_progress = False
             window.refresh_nearby_devices = lambda: None
             window.bridge = app.UiBridge()
+            window.refresh_animation_timer = QTimer(window)
             window._build_ui()
-            window.bridge.selection_ready.connect(window.finish_selection)
-            window.select_folder_button.clicked.connect(window.pick_folder)
+            window._connect_signals()
             window.resize(420, 580)
             window.show()
             application.processEvents()
             assert window.final_state_label.text() == 'Idle'
             assert window.downloads_button.isVisible()
             assert window.final_state_label.geometry().center().y() == window.downloads_button.geometry().center().y()
-            with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(1) as pool:
+            with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory, ThreadPoolExecutor(1) as pool:
                 window._selection_pool = pool
-                tree = Path(directory) / 'Folder'
+                parent = Path(directory)
+                loose = parent / 'loose.txt'
+                loose.write_bytes(b'extra')
+                tree = parent / 'Folder'
                 tree.mkdir()
                 (tree / 'example.txt').write_bytes(b'stuff')
-                with patch.object(QFileDialog, 'getExistingDirectory', return_value=str(tree)) as choose:
-                    window.select_folder_button.click()
-                    choose.assert_called_once()
-                deadline = time.monotonic() + 4
-                while window._selection_pending and time.monotonic() < deadline:
-                    application.processEvents()
-                assert window.paths == [tree]
-                assert window.file_list.count() == 1
-                assert window._selections[0].file_count == 1
+                extra = [parent / ('extra-%d.txt' % i) for i in range(5)]
+                for file in extra:
+                    file.write_bytes(b'extra')
+                other_tree = parent / 'Other folder'
+                other_tree.mkdir()
+                (other_tree / 'example.txt').write_bytes(b'other')
+
+                def check_selection(expected):
+                    deadline = time.monotonic() + 4
+                    while window._selection_pending and time.monotonic() < deadline:
+                        application.processEvents()
+                        time.sleep(0.005)
+                    assert not window._selection_pending
+                    assert set(window.paths) == set(expected), (window.paths, window.selection_error.text())
+                    assert window.file_list.count() == len(expected)
+
+                drop_area = window.file_list
+                folder_button = window.add_folder_button
+                files_button = window.add_files_button
+                assert folder_button.toolTip() == folder_button.accessibleName() == 'Add folder'
+                assert not folder_button.text() and not folder_button.icon().isNull()
+                assert files_button.isVisible() and folder_button.isVisible()
+                assert window.selection_summary.text() == '0 items · 0 B'
+                assert not window.clear_selection_button.isEnabled()
+                with (
+                    patch.object(Path, 'home', return_value=parent),
+                    patch.object(app.QFileDialog, 'getOpenFileNames', side_effect=[
+                            ([str(file) for file in extra], ''), ([], ''), ([], ''), ([], ''), ([], ''), ([], ''),
+                    ]) as open_files,
+                    patch.object(app.QFileDialog, 'getExistingDirectory', side_effect=[
+                        str(tree), str(other_tree), '',
+                    ]) as open_folder,
+                ):
+                    QTest.mouseClick(drop_area.viewport(), Qt.LeftButton)
+                    check_selection(extra)
+                    open_files.assert_called_once_with(window, 'Add files', str(parent))
+                    assert not open_folder.called
+                    for key in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+                        QTest.keyClick(drop_area, key)
+                    QTest.mouseClick(drop_area, Qt.LeftButton, pos=QPoint(15, 15))
+                    QTest.mouseClick(files_button, Qt.LeftButton)
+                    assert open_files.call_count == 6
+                    check_selection(extra)
+                    assert window.selection_summary.text() == '5 items · 25 B'
+                    assert window.clear_selection_button.isEnabled()
+
+                    files_button.setFocus()
+                    QTest.keyClick(files_button, Qt.Key_Tab)
+                    assert folder_button.hasFocus()
+                    QTest.keyClick(folder_button, Qt.Key_Space)
+                    open_folder.assert_called_once_with(window, 'Add folder', str(parent))
+                    QTest.mouseClick(folder_button, Qt.LeftButton)
+                    QTest.mouseClick(folder_button, Qt.LeftButton)
+                    check_selection([*extra, tree, other_tree])
+                    assert open_folder.call_count == 3 and open_files.call_count == 6
+                    assert window.selection_summary.text() == '7 items · 35 B'
+                    assert files_button.isVisible() and folder_button.isVisible()
+
+                    scroll_bar = drop_area.verticalScrollBar()
+                    assert not scroll_bar.isVisible()
+                    assert scroll_bar.maximum() > 0
+                    assert folder_button.parentWidget() is not drop_area
+
+                    window.workflow_active = True
+                    window.set_busy(True)
+                    assert not drop_area.isEnabled() and not folder_button.isEnabled()
+                    assert not files_button.isEnabled() and not window.clear_selection_button.isEnabled()
+                    QTest.mouseClick(folder_button, Qt.LeftButton)
+                    QTest.keyClick(drop_area, Qt.Key_Return)
+                    window.pick_files()
+                    window.pick_folder()
+                    assert open_folder.call_count == 3 and open_files.call_count == 6
+                    window.workflow_active = False
+                    window.set_busy(False)
+                clipboard = QMimeData()
+                clipboard.setUrls([QUrl.fromLocalFile(str(path)) for path in (tree, loose)]
+                                  + [QUrl('https://example.invalid/item')])
+                application.clipboard().setMimeData(clipboard)
+                drop_area.setFocus()
+                QTest.keyClick(drop_area, Qt.Key_V, Qt.ControlModifier)
+                application.clipboard().clear()
+                check_selection([*extra, tree, other_tree, loose])
+                dropped = parent / 'dropped.txt'
+                dropped.write_bytes(b'dropped')
+                dropped_tree = parent / 'Dropped folder'
+                dropped_tree.mkdir()
+                (dropped_tree / 'example.txt').write_bytes(b'stuff')
+                mime = QMimeData()
+                mime.setUrls([QUrl.fromLocalFile(str(path)) for path in (tree, dropped, dropped_tree)])
+                for target in (drop_area.viewport(), drop_area):
+                    pos = QPoint(15, 15)
+                    enter = QDragEnterEvent(pos, Qt.CopyAction, mime, Qt.LeftButton, Qt.NoModifier)
+                    drop = QDropEvent(QPointF(pos), Qt.CopyAction, mime, Qt.LeftButton, Qt.NoModifier)
+                    application.sendEvent(target, enter)
+                    application.sendEvent(target, drop)
+                    assert enter.isAccepted() and drop.isAccepted()
+                    check_selection([*extra, tree, other_tree, loose, dropped, dropped_tree])
+                folder = next(selection for selection in window._selections if selection.path == dropped_tree)
+                assert folder.file_count == 1 and folder.size == len(b'stuff')
+                window.remove_path(str(dropped))
+                check_selection([*extra, tree, other_tree, loose, dropped_tree])
+                assert window.selection_summary.text() == '9 items · 45 B'
+                QTest.mouseClick(window.clear_selection_button, Qt.LeftButton)
+                check_selection([])
+                assert window.selection_summary.text() == '0 items · 0 B'
+                assert not window.clear_selection_button.isEnabled()
+                window.add_paths([*extra, tree, other_tree, loose, dropped, dropped_tree])
+                check_selection([*extra, tree, other_tree, loose, dropped, dropped_tree])
                 window.workflow_active = True
                 window._send_transfer_id = 'send'
                 window.selected_endpoint = {'name': 'Nearby'}
@@ -70,11 +306,17 @@ class WidgetLifecycleTests(unittest.TestCase):
                     bytes_per_second=5, eta_seconds=1, total_files=1))
                 window._set_notification('network', 'Check your network.')
                 application.processEvents()
-                assert window.receive_file_label.text() == 'Folder'
+                assert window.receive_file_label.text() == '10 items'
                 assert window.progress.isVisible() and window.final_state_label.text() == 'Transferring…'
                 assert window.receive_file_label.y() < window.progress.y() < window.final_state_label.y()
                 assert window.receive_summary_label.y() < window.final_state_label.y() < window.notification_area.y()
                 assert window.cancel_button.isVisible() and not window.downloads_button.isVisible()
+                status_y = window.final_state_label.y()
+                window.update_progress(SimpleNamespace(
+                    direction='send', transfer_id='send', percent=80, bytes_transferred=4, total_bytes=5,
+                    bytes_per_second=0, eta_seconds=None, total_files=1))
+                application.processEvents()
+                assert window.final_state_label.y() == status_y
                 window._show_final_transfer(
                     direction='receive', state='Completed', peer_name='Nearby', files=('Folder',),
                     total_bytes=5, transferred_bytes=5, elapsed_seconds=2, stream_seconds=1,

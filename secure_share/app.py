@@ -11,8 +11,11 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QSize, QStandardPaths, Qt, QTimer, QUrl, Signal, Slot
-from PySide6.QtGui import QColor, QCloseEvent, QDesktopServices, QDragEnterEvent, QDropEvent, QIcon, QPalette, QTransform
+from PySide6.QtCore import QEvent, QMimeData, QObject, QSize, QStandardPaths, Qt, QTimer, QUrl, Signal, Slot
+from PySide6.QtGui import (
+    QColor, QCloseEvent, QDesktopServices, QDragEnterEvent, QDropEvent, QIcon,
+    QKeySequence, QPalette, QShortcut, QTransform,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -125,39 +128,68 @@ class UiBridge(QObject):
         return result if isinstance(result, TransferApproval) else None
 
 
+def _local_paths(data: QMimeData | None) -> list[Path]:
+    if data is None:
+        return []
+    return [Path(url.toLocalFile()) for url in data.urls() if url.isLocalFile()]
+
+
 class DropList(QListWidget):
     files_dropped = Signal(object)
+    browse_requested = Signal()
 
     def __init__(self):
         super().__init__()
         self.setAcceptDrops(True)
-        self.setSelectionMode(QListWidget.ExtendedSelection)
-        self.setMinimumHeight(80)
-        self.setMaximumHeight(140)
-        self.setStyleSheet("QListWidget { border: none; background: transparent; }")
-        self.placeholder = QLabel("Drop files or folders here", self.viewport())
+        self.setSelectionMode(QListWidget.NoSelection)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setMinimumHeight(100)
+        self.setMaximumHeight(190)
+        self.setObjectName("dropZone")
+        self.setAccessibleName("Add files and folders by dropping, pasting, or choosing them")
+        self.setToolTip("Click to choose files. Drop files and folders here or paste with Ctrl+V.")
+        self.setCursor(Qt.PointingHandCursor)
+        self.setStyleSheet(
+            "QListWidget#dropZone { background-color: palette(base); border: 2px dashed #8a8f98; border-radius: 10px; }"
+            "QListWidget#dropZone:enabled:hover, QListWidget#dropZone:focus "
+            "{ border-color: palette(highlight); }"
+        )
+        self.placeholder = QLabel(self)
+        drop_icon = MaterialIcon("upload_file", size=40)
+        self.placeholder.setPixmap(drop_icon.pixmap(QSize(40, 40), color=QColor("#8a8f98")))
         self.placeholder.setAlignment(Qt.AlignCenter)
         self.placeholder.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self.placeholder.setStyleSheet(
-            f"color: {self.palette().color(QPalette.Text).name()}; background: transparent; "
-            "font-size: 13px; font-weight: 600;"
-        )
-        upload = MaterialIcon("upload")
-        upload.set_color(self.palette().color(QPalette.Text))
-        self.placeholder_icon = QLabel(self.viewport())
-        self.placeholder_icon.setPixmap(upload.pixmap(20, 20))
-        self.placeholder_icon.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.placeholder.setStyleSheet("background: transparent;")
         self.sync_empty_state()
 
     def sync_empty_state(self) -> None:
         self.placeholder.setVisible(self.count() == 0)
-        self.placeholder_icon.setVisible(self.count() == 0)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        self.placeholder.setGeometry(self.viewport().rect())
-        icon_x = max(4, (self.viewport().width() - self.placeholder.fontMetrics().horizontalAdvance(self.placeholder.text())) // 2 - 28)
-        self.placeholder_icon.setGeometry(icon_x, (self.viewport().height() - 20) // 2, 20, 20)
+        self.placeholder.setGeometry(self.rect().adjusted(4, 4, -4, -4))
+
+    def event(self, event: QEvent) -> bool:
+        # The list frame is outside the viewport and receives these events directly.
+        if self.isEnabled() and event.type() in (
+            QEvent.MouseButtonRelease, QEvent.DragEnter, QEvent.DragMove, QEvent.DragLeave, QEvent.Drop,
+        ):
+            return self.viewportEvent(event)
+        return super().event(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self.setFocus(Qt.MouseFocusReason)
+            self.browse_requested.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+            self.browse_requested.emit()
+            return
+        super().keyPressEvent(event)
 
     def clear(self) -> None:
         super().clear()
@@ -171,9 +203,10 @@ class DropList(QListWidget):
         event.acceptProposedAction()
 
     def dropEvent(self, event: QDropEvent) -> None:
-        paths = [Path(url.toLocalFile()) for url in event.mimeData().urls() if url.isLocalFile()]
-        self.files_dropped.emit(paths)
-        event.acceptProposedAction()
+        paths = _local_paths(event.mimeData())
+        if paths:
+            self.files_dropped.emit(paths)
+            event.acceptProposedAction()
 
 
 def _readable_size(size: int | float) -> str:
@@ -422,6 +455,7 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._connect_signals()
+        self.refresh_nearby_devices()
 
         # Zeroconf registration probes the network and must not delay the first paint.
         self._discovery_start_thread = threading.Thread(
@@ -559,25 +593,41 @@ class MainWindow(QMainWindow):
         root.addLayout(header)
         self.update_receive_status("ready")
 
-        self.drop_zone = QWidget()
-        self.drop_zone.setObjectName("dropZone")
-        self.drop_zone.setStyleSheet(
-            "#dropZone { border: 2px dashed #8a8f98; border-radius: 10px; }")
-        drop_layout = QVBoxLayout(self.drop_zone)
-        drop_layout.setContentsMargins(10, 3, 10, 7)
-        drop_layout.setSpacing(2)
+        selection_header = QHBoxLayout()
+        selection_header.addWidget(QLabel("Selected items"))
+        selection_header.addStretch()
+        self.add_files_button = QToolButton()
+        self.add_folder_button = QToolButton()
+        for button, label, icon_name in (
+            (self.add_files_button, "Add files", "upload_file"),
+            (self.add_folder_button, "Add folder", "create_new_folder"),
+        ):
+            icon = MaterialIcon(icon_name)
+            icon.set_color(self.palette().color(QPalette.ButtonText))
+            button.setIcon(icon)
+            button.setIconSize(QSize(18, 18))
+            button.setFixedSize(26, 26)
+            button.setAutoRaise(True)
+            button.setToolTip(label)
+            button.setAccessibleName(label)
+            selection_header.addWidget(button)
+        root.addLayout(selection_header)
+
         self.file_list = DropList()
-        drop_layout.addWidget(self.file_list)
-        selection_actions = QHBoxLayout()
-        selection_actions.addStretch(1)
-        self.select_files_button = QPushButton("Select files")
-        self.select_folder_button = QPushButton("Select folder")
-        for button in (self.select_files_button, self.select_folder_button):
-            button.setFixedHeight(25)
-            selection_actions.addWidget(button)
-        selection_actions.addStretch(1)
-        drop_layout.addLayout(selection_actions)
-        root.addWidget(self.drop_zone)
+        root.addWidget(self.file_list, 1)
+        selection_footer = QHBoxLayout()
+        self.selection_summary = QLabel("0 items · 0 B")
+        self.selection_summary.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
+        selection_footer.addWidget(self.selection_summary)
+        selection_footer.addStretch()
+        self.clear_selection_button = QToolButton()
+        self.clear_selection_button.setText("Clear all")
+        self.clear_selection_button.setAutoRaise(True)
+        self.clear_selection_button.setEnabled(False)
+        selection_footer.addWidget(self.clear_selection_button)
+        root.addLayout(selection_footer)
+        paste = QShortcut(QKeySequence(QKeySequence.StandardKey.Paste), self)
+        paste.activated.connect(self.paste_paths)
         device_header = QHBoxLayout()
         self.device_instruction = QLabel("Nearby devices")
         self.device_instruction.setMinimumWidth(0)
@@ -759,8 +809,10 @@ class MainWindow(QMainWindow):
         self.bridge.trust_changed.connect(self.refresh_nearby_devices)
         self.bridge.radio_loaded.connect(self._finish_radio_load)
         self.file_list.files_dropped.connect(self.add_paths)
-        self.select_files_button.clicked.connect(self.pick_files)
-        self.select_folder_button.clicked.connect(self.pick_folder)
+        self.file_list.browse_requested.connect(self.pick_files)
+        self.add_files_button.clicked.connect(self.pick_files)
+        self.add_folder_button.clicked.connect(self.pick_folder)
+        self.clear_selection_button.clicked.connect(self.clear_selection)
         self.edit_profile_button.clicked.connect(self.edit_profile)
         self.refresh_button.clicked.connect(self.refresh_devices)
         self.refresh_animation_timer.timeout.connect(self.advance_refresh_animation)
@@ -822,7 +874,7 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def add_paths(self, paths: list[Path]) -> None:
-        if self.workflow_active or self.receiving or not paths:
+        if self._closing or self.workflow_active or self.receiving or not paths:
             return
         self._selection_queue.extend(paths)
         self._scan_selection()
@@ -833,6 +885,7 @@ class MainWindow(QMainWindow):
         paths = self.paths + self._selection_queue
         self._selection_queue.clear()
         self._selection_pending = True
+        self.clear_selection_button.setEnabled(False)
         self.refresh_nearby_devices()
 
         def check_cancelled() -> None:
@@ -874,16 +927,47 @@ class MainWindow(QMainWindow):
                 self.file_list.setItemWidget(item, row)
             self.file_list.sync_empty_state()
         self._scan_selection()
+        self._update_selection_summary()
         self.refresh_nearby_devices()
 
-    def pick_files(self) -> None:
-        files, _ = QFileDialog.getOpenFileNames(self, "Choose files")
-        self.add_paths([Path(value) for value in files])
+    def _update_selection_summary(self) -> None:
+        count = len(self._selections)
+        size = sum(selection.size for selection in self._selections)
+        self.selection_summary.setText(f"{count} {'item' if count == 1 else 'items'} · {_readable_size(size)}")
+        self.clear_selection_button.setEnabled(
+            bool(count) and not self._selection_pending and not self.workflow_active and not self.receiving
+        )
 
+    @Slot()
+    def clear_selection(self) -> None:
+        if self._closing or self.workflow_active or self.receiving or self._selection_pending:
+            return
+        self.paths.clear()
+        self._selections.clear()
+        self.file_list.clear()
+        self.selection_error.hide()
+        self._update_selection_summary()
+        self.refresh_nearby_devices()
+
+    @Slot()
+    def pick_files(self) -> None:
+        if self._closing or self.workflow_active or self.receiving:
+            return
+        files, _ = QFileDialog.getOpenFileNames(self, "Add files", str(Path.home()))
+        if files:
+            self.add_paths([Path(file) for file in files])
+
+    @Slot()
     def pick_folder(self) -> None:
-        directory = QFileDialog.getExistingDirectory(self, "Choose a folder")
-        if directory:
-            self.add_paths([Path(directory)])
+        if self._closing or self.workflow_active or self.receiving:
+            return
+        folder = QFileDialog.getExistingDirectory(self, "Add folder", str(Path.home()))
+        if folder:
+            self.add_paths([Path(folder)])
+
+    @Slot()
+    def paste_paths(self) -> None:
+        self.add_paths(_local_paths(QApplication.clipboard().mimeData()))
 
     @Slot()
     def edit_profile(self) -> None:
@@ -930,25 +1014,29 @@ class MainWindow(QMainWindow):
         self.paths.pop(row)
         self._selections.pop(row)
         self.file_list.sync_empty_state()
+        self._update_selection_summary()
         self.refresh_nearby_devices()
 
     def show_device_menu(self, position) -> None:
         item = self.devices.itemAt(position)
         if not item or not item.data(DEVICE_TRUSTED_ROLE):
             return
+        device_id = item.data(DEVICE_ID_ROLE)
+        # Discovery can rebuild the list while a menu or dialog is open.
+        del item
+        if not device_id:
+            return
+        device_id = str(device_id)
         menu = QMenu(self)
         rename = menu.addAction("Rename device")
         revoke = menu.addAction("Revoke trust")
-        selected = menu.exec(self.devices.mapToGlobal(position))
-        if selected not in (rename, revoke):
+        selected = menu.exec(self.devices.viewport().mapToGlobal(position))
+        if self._closing or selected not in (rename, revoke):
             return
-        device_id = item.data(DEVICE_ID_ROLE)
-        if not device_id:
+        peer = self.store.peer(device_id)
+        if not peer or peer.get("blocked"):
             return
         if selected is rename:
-            peer = self.store.peer(str(device_id))
-            if not peer:
-                return
             alias, accepted = QInputDialog.getText(
                 self, "Rename trusted device", "Device name:", text=peer["name"]
             )
@@ -957,19 +1045,30 @@ class MainWindow(QMainWindow):
             if len(alias.strip()) > 80:
                 self.status.setText("Device names must be 80 characters or fewer.")
                 return
-            self.store.rename_peer(str(device_id), alias)
+        else:
+            answer = QMessageBox.question(
+                self, "Revoke trust",
+                "Revoke trust for this device? Future transfers will require approval and establish trust again.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            )
+            if answer != QMessageBox.Yes:
+                return
+
+        if self._closing:
+            return
+        current_peer = self.store.peer(device_id)
+        if (
+            not current_peer
+            or current_peer.get("blocked")
+            or current_peer.get("public_key") != peer.get("public_key")
+        ):
+            return
+        if selected is rename:
+            self.store.rename_peer(device_id, alias)
             self.status.setText("Trusted device name updated.")
-            self.refresh_nearby_devices()
-            return
-        answer = QMessageBox.question(
-            self, "Revoke trust",
-            "Revoke trust for this device? Future transfers will require approval and establish trust again.",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
-        )
-        if answer != QMessageBox.Yes:
-            return
-        self.store.revoke_trust(str(device_id))
-        self.status.setText("Device trust revoked. Transfer history was kept.")
+        else:
+            self.store.revoke_trust(device_id)
+            self.status.setText("Device trust revoked. Transfer history was kept.")
         self.refresh_nearby_devices()
 
     def refresh_devices(self) -> None:
@@ -1147,7 +1246,10 @@ class MainWindow(QMainWindow):
 
     def set_busy(self, busy: bool) -> None:
         self.devices.setEnabled(not busy)
-        self.drop_zone.setEnabled(not busy)
+        self.file_list.setEnabled(not busy)
+        self.add_files_button.setEnabled(not busy)
+        self.add_folder_button.setEnabled(not busy)
+        self.clear_selection_button.setEnabled(not busy and bool(self._selections) and not self._selection_pending)
         self.edit_profile_button.setEnabled(not busy)
         self.refresh_button.setEnabled(not busy and not self.refresh_in_progress)
         self.cancel_button.setVisible(busy)
@@ -2041,8 +2143,8 @@ class MainWindow(QMainWindow):
         self.receive_rate_label.setText(speed)
         self.transfer_duration_label.setText(_readable_duration(progress.eta_seconds))
         self.receive_summary_label.show()
-        self.receive_rate_label.setVisible(bool(speed))
-        self.transfer_duration_label.setVisible(progress.eta_seconds is not None)
+        self.receive_rate_label.show()
+        self.transfer_duration_label.show()
         self.progress.show()
         self.receive_details.show()
 
@@ -2260,6 +2362,7 @@ class MainWindow(QMainWindow):
             self.paths.clear()
             self._selections.clear()
             self.file_list.clear()
+            self._update_selection_summary()
         self.reset_workflow()
 
     @Slot(object)

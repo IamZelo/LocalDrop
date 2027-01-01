@@ -603,6 +603,7 @@ class WorkflowTests(unittest.TestCase):
         self.window.receive_summary_label.setText.assert_called_with("100 B / 100 B")
 
     def test_offline_trusted_device_can_be_revoked(self):
+        self.window.store.peer.return_value = {"name": "Offline device", "blocked": False}
         item = Mock()
         item.data.side_effect = lambda role: {
             app.DEVICE_TRUSTED_ROLE: True,

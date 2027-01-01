@@ -1047,8 +1047,6 @@ class NetworkManager:
             len(offer["files"]),
         )
         for expected_index, manifest in enumerate(offer["files"]):
-            if expected_index:
-                self._activity(transfer_id, "receive", TransferPhase.STREAM, method)
             self._check_cancelled(cancel_event, "file_stream")
             kind, start = recv_frame(sock)
             if kind != "json" or start != {"index": expected_index, "type": "file_start"}:
@@ -1079,7 +1077,8 @@ class NetworkManager:
                     kind, end = recv_frame(sock)
                     if kind != "json" or end != {"index": expected_index, "type": "file_end"}:
                         raise NetworkError("Missing file terminator")
-                    self._activity(transfer_id, "receive", TransferPhase.VERIFY, method)
+                    if expected_index == len(offer["files"]) - 1:
+                        self._activity(transfer_id, "receive", TransferPhase.VERIFY, method)
                     if digest.hexdigest() != manifest["sha256"]:
                         raise NetworkError("File integrity verification failed")
                     self._check_cancelled(cancel_event, "receiver_verification")

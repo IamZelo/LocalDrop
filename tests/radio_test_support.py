@@ -43,10 +43,11 @@ def load(name):
         "secure_share.discovery": module("secure_share.discovery", DiscoveredPeer=Peer),
     }
     if name == "app":
-        core = module("PySide6.QtCore", QObject=object, QSize=Mock(), QStandardPaths=Mock(),
+        core = module("PySide6.QtCore", QEvent=Mock(), QMimeData=Mock(), QObject=object, QSize=Mock(), QStandardPaths=Mock(),
             Qt=types.SimpleNamespace(UserRole=1, ItemIsEnabled=2, ItemIsSelectable=4, CustomContextMenu=3), QTimer=Mock(), QUrl=Mock(),
             Signal=lambda *args: Mock(), Slot=lambda *args: lambda fn: fn)
-        gui = module("PySide6.QtGui", QColor=Mock(), QIcon=Mock(), QPalette=Mock(), QTransform=Mock(), QDesktopServices=Mock(),
+        gui = module("PySide6.QtGui", QColor=Mock(), QIcon=Mock(), QPalette=Mock(), QTransform=Mock(),
+            QDesktopServices=Mock(), QKeySequence=Mock(), QShortcut=Mock(),
             QCloseEvent=object, QDragEnterEvent=object, QDropEvent=object)
         widgets = module("PySide6.QtWidgets", **{key: type(key, (), {}) for key in
             ("QApplication", "QFileDialog", "QHBoxLayout", "QLabel", "QListWidget", "QListWidgetItem",
