@@ -289,7 +289,8 @@ class DeviceRow(QWidget):
                 f"font-size: 13px; font-weight: 650; color: {muted_color};"
             )
         else:
-            name_label.setStyleSheet("font-size: 13px; font-weight: 650;")
+            name_color = self.palette().color(QPalette.Active, QPalette.Text).name()
+            name_label.setStyleSheet(f"font-size: 13px; font-weight: 650; color: {name_color};")
         # Visibility is set before the nested layout is attached. Parent this
         # label now so Qt cannot briefly show it as a standalone window.
         detail_label = QLabel(detail, self)
@@ -841,27 +842,18 @@ class MainWindow(QMainWindow):
     def _apply_device_list_theme(self) -> None:
         palette = self.palette()
         border = palette.color(QPalette.Mid).name()
-        selected = palette.color(QPalette.Highlight).name()
-        selected_text = palette.color(QPalette.HighlightedText).name()
-        
-        # Grab the base window background color
-        base_color = palette.color(QPalette.Base)
-        
-        # Check if the theme is Light or Dark based on text luminance
-        is_dark_mode = palette.color(QPalette.Text).value() > 128
-        
-        # Generate a high-contrast hover color relative to the background
-        if is_dark_mode:
-            hover = base_color.lighter(130).name()
-        else:
-            hover = base_color.darker(110).name()
-            
+        dark_theme = palette.color(QPalette.Base).lightness() < 128
+        selected, selected_border, hover = (
+            ("#25313e", "#4878ac", "#353535") if dark_theme
+            else ("#e8f1fa", "#729bc4", "#e9e9e9")
+        )
         self.devices.setStyleSheet(
             f"QListWidget {{ border: 1px solid {border}; border-radius: 9px; padding: 5px; }}"
-            "QListWidget::item { border-radius: 7px; margin: 2px; }"
-            f"QListWidget::item:hover {{ background: {hover}; }}"
-            f"QListWidget::item:selected {{ background: {selected}; color: {selected_text}; }}"
-            f"QListWidget::item:selected:!active {{ background: {selected}; color: {selected_text}; }}"
+            "QListWidget::item { border: 1px solid transparent; border-radius: 7px; }"
+            f"QListWidget::item:enabled:hover:!selected {{ background-color: {hover}; }}"
+            f"QListWidget::item:selected, QListWidget::item:selected:!active, "
+            f"QListWidget::item:selected:disabled, QListWidget::item:selected:hover "
+            f"{{ background-color: {selected}; border: 1px solid {selected_border}; }}"
         )
 
     @Slot(object)
@@ -1311,6 +1303,8 @@ class MainWindow(QMainWindow):
         self._refresh_application_status()
 
     def _matches_transfer(self, direction: str, transfer_id: str) -> bool:
+        if self._closing:
+            return False
         if direction == "send":
             return self.workflow_active and transfer_id == self._send_transfer_id
         return self.receiving and transfer_id == self._receive_transfer_id
@@ -1808,6 +1802,13 @@ class MainWindow(QMainWindow):
             self._add_device_section("Offline")
         for row in sorted(offline_rows, key=lambda value: value["name"].casefold()):
             self._add_device_row(row, files_ready)
+        if self.workflow_active and self.selected_endpoint:
+            device_id = self.selected_endpoint.get("device_id")
+            for index in range(self.devices.count()):
+                item = self.devices.item(index)
+                if item.data(DEVICE_ID_ROLE) == device_id:
+                    item.setSelected(True)
+                    break
 
     def _add_device_section(self, title: str) -> None:
         item = QListWidgetItem()
@@ -2150,7 +2151,7 @@ class MainWindow(QMainWindow):
 
 
     def incoming_offer_timeout(self, info: dict) -> None:
-        if self.receiving and not self.receive_offer_active and self._receive_info is info:
+        if not self._closing and self.receiving and not self.receive_offer_active and self._receive_info is info:
             self._finish_receive_connection("Failed", "No file offer arrived. Ask the sender to retry")
 
     def _finish_receive_connection(self, state: str, reason: str = "") -> None:
@@ -2439,7 +2440,7 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def finish_receive(self, completion=None) -> None:
-        if completion is None:
+        if self._closing or completion is None:
             return
         transfer_id = completion.transfer_id
         if completion.status == "completed":
@@ -2618,6 +2619,9 @@ class MainWindow(QMainWindow):
         event.ignore()
         self.hide()
         self.bridge.cancel_pending()
+        for dialog in self.findChildren(QDialog):
+            if dialog.isVisible():
+                dialog.reject()
         self.refresh_animation_timer.stop()
         if self.scan_timer:
             self.scan_timer.stop()

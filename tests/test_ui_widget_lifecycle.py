@@ -102,6 +102,8 @@ class WidgetLifecycleTests(unittest.TestCase):
             window.device_instruction = QLabel()
             window.status = QLabel()
             window.paths = []
+            window.workflow_active = False
+            window.selected_endpoint = None
             window._selection_pending = window._closing = False
             window.radio_peers = {}
             window.store = Mock()

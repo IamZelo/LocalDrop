@@ -546,6 +546,18 @@ class WorkflowTests(unittest.TestCase):
         self.window.reset_workflow.assert_not_called()
         self.window.network.cancel_active_transfer.assert_not_called()
 
+    def test_late_transfer_callbacks_do_not_update_or_retry_during_shutdown(self):
+        w = self.window
+        w._closing = True
+        w._network_retry_pending = True
+        w._wait_for_lan_route = Mock()
+        w._show_sender_failure = Mock()
+        w.update_transfer_activity(app.TransferActivity("send", "send", app.TransferPhase.CONNECT))
+        w.finish_transfer_result(SimpleNamespace(transfer_id="send", cancelled=True))
+        w.final_state_label.setText.assert_not_called()
+        w._wait_for_lan_route.assert_not_called()
+        w._show_sender_failure.assert_not_called()
+
     def test_confirmed_transport_badge_updates_after_lan_fallback(self):
         self.window.transport_badge = Mock()
         self.window.palette = Mock()
