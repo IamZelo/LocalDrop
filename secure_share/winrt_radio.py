@@ -8,6 +8,7 @@ import platform
 import sys
 import threading
 import traceback
+import uuid
 from typing import Callable
 
 from .identity import b64, unb64
@@ -287,6 +288,7 @@ class PythonWinRTRadio:
             request.close()
             return
         self._wifi_direct_in_progress = True
+        request_id = uuid.uuid4().hex
         try:
             decision = threading.Event()
             self._pending_decisions.add(decision)
@@ -294,6 +296,7 @@ class PythonWinRTRadio:
                 "event": "wifi_direct_connection_request",
                 "name": request.device_information.name or "Nearby device",
                 "id": request.device_information.id,
+                "request_id": request_id,
                 "accepted": False,
                 "_decision": decision,
             }
@@ -303,9 +306,9 @@ class PythonWinRTRadio:
                 logger.info("Incoming Wi-Fi Direct request was declined or timed out")
                 return
             logger.info("Incoming transport accepted; file approval is still required")
-            await asyncio.wait_for(self._accept_request(request), 90)
+            await asyncio.wait_for(self._accept_request(request, request_id), 90)
         except TimeoutError:
-            self.on_event({"event": "wifi_direct_error", "phase": "wifi_direct_accept",
+            self.on_event({"event": "wifi_direct_error", "phase": "wifi_direct_accept", "request_id": request_id,
                            "message": "Incoming Wi-Fi Direct negotiation timed out after 90 seconds"})
         finally:
             if "decision" in locals():
@@ -327,7 +330,7 @@ class PythonWinRTRadio:
         parameters.group_owner_intent = 15 if is_go_intent else 0
         return parameters, information
 
-    async def _accept_request(self, request) -> None:
+    async def _accept_request(self, request, request_id: str) -> None:
         from winrt.windows.devices.wifidirect import WiFiDirectDevice
 
         try:
@@ -402,11 +405,12 @@ class PythonWinRTRadio:
                 raise RadioOperationError(
                     "wifi_direct_accept", "Windows returned no Wi-Fi Direct device for the accepted request"
                 )
-            self._track_connection(device, information.name)
+            self._track_connection(device, information.name, request_id=request_id)
         except Exception as exc:
             logger.exception("Incoming Wi-Fi Direct request failed")
             event = _exception_event("wifi_direct_error", exc)
             event["phase"] = "wifi_direct_accept"
+            event["request_id"] = request_id
             self.on_event(event)
 
     def scan_wifi_direct(self) -> None:
@@ -662,7 +666,8 @@ class PythonWinRTRadio:
             except Exception as exc:
                 logger.warning("Error restarting Wi-Fi Direct publisher: %s", exc)
 
-    def _track_connection(self, device, name: str, attempt_id: str | None = None) -> None:
+    def _track_connection(self, device, name: str, attempt_id: str | None = None,
+                          request_id: str | None = None) -> None:
         logger.info("Wi-Fi Direct connected to %s (%s)", name, device.device_id)
         previous = self.connections.get(device.device_id)
         if previous is not None and previous is not device:
@@ -673,14 +678,16 @@ class PythonWinRTRadio:
             status_name = _enum_name(sender.connection_status)
             logger.info("Wi-Fi Direct connection status changed: %s for %s", status_name, sender.device_id)
             self.on_event(
-                {"event": "wifi_direct_connection_status", "id": sender.device_id, "status": status_name}
+                {"event": "wifi_direct_connection_status", "id": sender.device_id, "status": status_name,
+                 "attempt_id": attempt_id, "request_id": request_id}
             )
             if status_name == "DISCONNECTED":
                 try:
                     sender.close()
                 except Exception:
                     pass
-                self.connections.pop(sender.device_id, None)
+                if self.connections.get(sender.device_id) is device:
+                    self.connections.pop(sender.device_id, None)
                 if self.wifi_publisher is not None:
                     try:
                         logger.info("Restarting Wi-Fi Direct publisher after disconnect")
@@ -693,6 +700,7 @@ class PythonWinRTRadio:
         for endpoint in device.get_connection_endpoint_pairs():
             self.on_event(
                 {"event": "wifi_direct_connected", "id": device.device_id, "name": name, "attempt_id": attempt_id,
+                 "request_id": request_id,
                  "local_address": endpoint.local_host_name.canonical_name,
                  "remote_address": endpoint.remote_host_name.canonical_name}
             )

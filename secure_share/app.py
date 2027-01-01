@@ -40,7 +40,7 @@ try:  # lightweight test boundaries may expose only the peer record
     from .discovery import Discovery
 except ImportError:  # pragma: no cover - used by isolated UI tests
     Discovery = None  # type: ignore[misc,assignment]
-from .connectivity import Transport
+from .connectivity import TransferActivity, TransferPhase, Transport
 from .ethernet import adapter_states
 from .firewall import FirewallPlan, plan_for_adapter, run_with_consent
 from .identity import load_or_create_identity, unb64, update_display_name
@@ -51,7 +51,9 @@ from .transport_method import TransportMethod
 if sys.platform == "win32":
     from .native_radio import NativeRadio
 from .network import InteractionCallbacks, NetworkManager, TransferApproval
+from .protocol import FOLDER_CAPABILITY
 from .storage import LocalStore
+from .transfer_paths import Selection, scan_sources
 
 logger = logging.getLogger("secure_share.app")
 DEVICE_DATA_ROLE = Qt.UserRole
@@ -74,15 +76,15 @@ class Request:
 class UiBridge(QObject):
     status_changed = Signal(str)
     progress_changed = Signal(object)
+    transfer_activity = Signal(object)
+    selection_ready = Signal(object)
     transfer_offer = Signal(object)
-    transfer_finished = Signal(bool)
     transfer_result = Signal(object)
     receive_finished = Signal(object)
     receive_started = Signal(object)
     radio_event = Signal(object)
     discovery_changed = Signal(object)
     peer_verified = Signal(object)
-    transport_changed = Signal(object)
     trust_changed = Signal()
     radio_loaded = Signal(object)
     network_setup_result = Signal(object)
@@ -125,7 +127,6 @@ class UiBridge(QObject):
 
 class DropList(QListWidget):
     files_dropped = Signal(object)
-    select_requested = Signal()
 
     def __init__(self):
         super().__init__()
@@ -133,11 +134,8 @@ class DropList(QListWidget):
         self.setSelectionMode(QListWidget.ExtendedSelection)
         self.setMinimumHeight(80)
         self.setMaximumHeight(140)
-        self.setStyleSheet(
-            "QListWidget { border: 2px dashed #8a8f98; border-radius: 10px; padding: 12px; }"
-            "QListWidget:focus, QListWidget:hover { border-color: #60a5fa; background: rgba(96, 165, 250, 18); }"
-        )
-        self.placeholder = QLabel("Drop files here or browse", self.viewport())
+        self.setStyleSheet("QListWidget { border: none; background: transparent; }")
+        self.placeholder = QLabel("Drop files or folders here", self.viewport())
         self.placeholder.setAlignment(Qt.AlignCenter)
         self.placeholder.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.placeholder.setStyleSheet(
@@ -161,13 +159,6 @@ class DropList(QListWidget):
         icon_x = max(4, (self.viewport().width() - self.placeholder.fontMetrics().horizontalAdvance(self.placeholder.text())) // 2 - 28)
         self.placeholder_icon.setGeometry(icon_x, (self.viewport().height() - 20) // 2, 20, 20)
 
-    def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.LeftButton:
-            self.select_requested.emit()
-            event.accept()
-            return
-        super().mousePressEvent(event)
-
     def clear(self) -> None:
         super().clear()
         self.sync_empty_state()
@@ -181,7 +172,7 @@ class DropList(QListWidget):
 
     def dropEvent(self, event: QDropEvent) -> None:
         paths = [Path(url.toLocalFile()) for url in event.mimeData().urls() if url.isLocalFile()]
-        self.files_dropped.emit([path for path in paths if path.is_file()])
+        self.files_dropped.emit(paths)
         event.acceptProposedAction()
 
 
@@ -279,12 +270,15 @@ class DeviceRow(QWidget):
 class FileRow(QWidget):
     remove_requested = Signal(str)
 
-    def __init__(self, path: Path):
+    def __init__(self, selection: Selection):
         super().__init__()
-        self.path_key = str(path.resolve())
+        path = selection.path
+        self.path_key = str(path)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(8, 4, 4, 4)
-        label = QLabel(f"{path.name}  ·  {_readable_size(path.stat().st_size)}")
+        count = selection.file_count
+        detail = f"{count} {'file' if count == 1 else 'files'}  ·  " if selection.is_directory else ""
+        label = QLabel(f"{path.name}  ·  {detail}{_readable_size(selection.size)}")
         label.setToolTip(str(path))
         layout.addWidget(label, 1)
         remove = QToolButton()
@@ -354,7 +348,7 @@ class MainWindow(QMainWindow):
             lambda _succeeded: None,
             receive_finished=self.bridge.receive_finished.emit,
             result_finished=self.bridge.transfer_result.emit,
-            route_started=self.bridge.transport_changed.emit,
+            activity=self.bridge.transfer_activity.emit,
             trust_changed=self.bridge.trust_changed.emit,
             receive_started=self.bridge.receive_started.emit,
             unauthorized_route=self.bridge.unauthorized_route.emit,
@@ -376,12 +370,22 @@ class MainWindow(QMainWindow):
         self.radio_ready = False
         self.receiving = False
         self.incoming_radio_id = None
+        self._incoming_request_id: str | None = None
         self.receive_offer_active = False
         self.attempt_id = None
         self.selected_endpoint = None
         self.send_started = False
         self.send_started_at: float | None = None
         self.paths: list[Path] = []
+        self._selections: list[Selection] = []
+        self._selection_queue: list[Path] = []
+        self._selection_pending = False
+        self._selection_stop = threading.Event()
+        self._selection_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="file-selection")
+        self._send_transfer_id: str | None = None
+        self._receive_transfer_id: str | None = None
+        self._cancel_requested = False
+        self._retired_receives: set[str] = set()
         self._last_progress = None
         self._session_bytes = {"send": 0, "receive": 0}
         self._counted_transfers: set[tuple[str, str]] = set()
@@ -450,8 +454,8 @@ class MainWindow(QMainWindow):
                 self.identity.device_id, self.identity.display_name,
                 self.network.port, self.identity.public_b64,
                 self._emit_discovery_change,
-                frozenset({"lan", "wifi_direct", "readiness_probe_v1"}) if sys.platform == "win32"
-                else frozenset({"lan", "readiness_probe_v1"}),
+                frozenset({"lan", "wifi_direct", "readiness_probe_v1", FOLDER_CAPABILITY}) if sys.platform == "win32"
+                else frozenset({"lan", "readiness_probe_v1", FOLDER_CAPABILITY}),
             )
             if self._closing:
                 discovery.close()
@@ -555,9 +559,25 @@ class MainWindow(QMainWindow):
         root.addLayout(header)
         self.update_receive_status("ready")
 
+        self.drop_zone = QWidget()
+        self.drop_zone.setObjectName("dropZone")
+        self.drop_zone.setStyleSheet(
+            "#dropZone { border: 2px dashed #8a8f98; border-radius: 10px; }")
+        drop_layout = QVBoxLayout(self.drop_zone)
+        drop_layout.setContentsMargins(10, 3, 10, 7)
+        drop_layout.setSpacing(2)
         self.file_list = DropList()
-        self.file_list.setToolTip("Drop regular files here; folders are not transferred")
-        root.addWidget(self.file_list)
+        drop_layout.addWidget(self.file_list)
+        selection_actions = QHBoxLayout()
+        selection_actions.addStretch(1)
+        self.select_files_button = QPushButton("Select files")
+        self.select_folder_button = QPushButton("Select folder")
+        for button in (self.select_files_button, self.select_folder_button):
+            button.setFixedHeight(25)
+            selection_actions.addWidget(button)
+        selection_actions.addStretch(1)
+        drop_layout.addLayout(selection_actions)
+        root.addWidget(self.drop_zone)
         device_header = QHBoxLayout()
         self.device_instruction = QLabel("Nearby devices")
         self.device_instruction.setMinimumWidth(0)
@@ -601,7 +621,6 @@ class MainWindow(QMainWindow):
 
         self.receive_details = QWidget()
         self.receive_details.setObjectName("transferPanel")
-        self.receive_details.setMinimumHeight(112)
         details_layout = QVBoxLayout(self.receive_details)
         details_layout.setContentsMargins(12, 10, 12, 10)
         details_layout.setSpacing(4)
@@ -622,17 +641,16 @@ class MainWindow(QMainWindow):
         self.downloads_button = QPushButton("Downloads")
         self.downloads_button.setToolTip("Open the default receive folder")
         self.downloads_button.setFixedHeight(26)
-        title_row.addWidget(self.downloads_button)
         self.dismiss_button = QToolButton()
         self.dismiss_button.setText("×")
         self.dismiss_button.setToolTip("Dismiss transfer result")
         self.dismiss_button.setAccessibleName("Dismiss transfer result")
         self.dismiss_button.setFixedSize(22, 22)
         self.dismiss_button.hide()
-        title_row.addWidget(self.dismiss_button)
         details_layout.addLayout(title_row)
         secondary_row = QHBoxLayout()
         self.transfer_context_label = QLabel()
+        self.transfer_context_label.setTextFormat(Qt.PlainText)
         self.transfer_context_label.setStyleSheet("color: #9ca3af; font-size: 11px;")
         self.transfer_context_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         secondary_row.addWidget(self.transfer_context_label, 1)
@@ -646,9 +664,10 @@ class MainWindow(QMainWindow):
         self.final_state_label = QLabel()
         self.final_state_label.setStyleSheet("font-weight: 650;")
         self.final_state_label.setMinimumWidth(0)
-        self.final_state_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.final_state_label.setWordWrap(True)
+        self.final_state_label.setTextFormat(Qt.PlainText)
+        self.final_state_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.final_state_label.hide()
-        details_layout.addWidget(self.final_state_label)
         stats_row = QHBoxLayout()
         stats_row.setSpacing(16)
         self.receive_summary_label = QLabel()
@@ -663,7 +682,8 @@ class MainWindow(QMainWindow):
             stats_row.addWidget(label, 1)
         details_layout.addLayout(stats_row)
         actions = QHBoxLayout()
-        actions.addStretch()
+        actions.addWidget(self.final_state_label, 1)
+        actions.addWidget(self.downloads_button)
         self.cancel_button = QPushButton("Cancel")
         self.cancel_button.setToolTip("Cancel this transfer")
         self.cancel_button.setAccessibleName("Cancel transfer")
@@ -677,7 +697,8 @@ class MainWindow(QMainWindow):
         self.open_folder_button.setFixedHeight(28)
         self.open_folder_button.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.open_folder_button.hide()
-        stats_row.addWidget(self.open_folder_button)
+        actions.addWidget(self.open_folder_button)
+        actions.addWidget(self.dismiss_button)
         details_layout.addLayout(actions)
         self.receive_details.setStyleSheet(
             "#transferPanel { border: 1px solid rgba(128, 128, 128, 70); "
@@ -704,6 +725,11 @@ class MainWindow(QMainWindow):
         self.notification_area.setLayout(notice_row)
         self.notification_area.hide()
         details_layout.addWidget(self.notification_area)
+        self.selection_error = QLabel()
+        self.selection_error.setWordWrap(True)
+        self.selection_error.setTextFormat(Qt.PlainText)
+        self.selection_error.hide()
+        details_layout.addWidget(self.selection_error)
         self.setCentralWidget(central)
         self._show_idle_panel()
         if self.identity.fallback_storage:
@@ -712,8 +738,9 @@ class MainWindow(QMainWindow):
     def _connect_signals(self) -> None:
         self.bridge.status_changed.connect(self.show_transfer_message)
         self.bridge.progress_changed.connect(self.update_progress)
+        self.bridge.transfer_activity.connect(self.update_transfer_activity)
+        self.bridge.selection_ready.connect(self.finish_selection)
         self.bridge.transfer_offer.connect(self.confirm_transfer)
-        self.bridge.transfer_finished.connect(self.finish_transfer)
         self.bridge.transfer_result.connect(self.finish_transfer_result)
         self.bridge.receive_finished.connect(self.finish_receive)
         self.bridge.receive_started.connect(self.begin_receive)
@@ -726,14 +753,14 @@ class MainWindow(QMainWindow):
         self.notification_dismiss.clicked.connect(self.dismiss_notification)
         self.notification_action.clicked.connect(self.show_network_setup if sys.platform == "win32" else self.refresh_devices)
         self.open_folder_button.clicked.connect(self.open_final_folder)
-        self.bridge.transport_changed.connect(self.set_transfer_transport)
         self.bridge.network_setup_result.connect(self.finish_network_setup)
         if sys.platform == "win32":
             self.network_setup_button.clicked.connect(self.show_network_setup)
         self.bridge.trust_changed.connect(self.refresh_nearby_devices)
         self.bridge.radio_loaded.connect(self._finish_radio_load)
         self.file_list.files_dropped.connect(self.add_paths)
-        self.file_list.select_requested.connect(self.pick_files)
+        self.select_files_button.clicked.connect(self.pick_files)
+        self.select_folder_button.clicked.connect(self.pick_folder)
         self.edit_profile_button.clicked.connect(self.edit_profile)
         self.refresh_button.clicked.connect(self.refresh_devices)
         self.refresh_animation_timer.timeout.connect(self.advance_refresh_animation)
@@ -795,28 +822,68 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def add_paths(self, paths: list[Path]) -> None:
-        if self.workflow_active or self.receiving:
+        if self.workflow_active or self.receiving or not paths:
             return
-        existing = {str(path.resolve()) for path in self.paths}
-        for path in paths:
-            if path.is_file() and str(path.resolve()) not in existing:
-                self.paths.append(path)
+        self._selection_queue.extend(paths)
+        self._scan_selection()
+
+    def _scan_selection(self) -> None:
+        if self._selection_pending or not self._selection_queue or self._closing:
+            return
+        paths = self.paths + self._selection_queue
+        self._selection_queue.clear()
+        self._selection_pending = True
+        self.refresh_nearby_devices()
+
+        def check_cancelled() -> None:
+            if self._selection_stop.is_set():
+                raise InterruptedError("Selection cancelled")
+
+        def scan() -> None:
+            try:
+                selections, _, _ = scan_sources(paths, check_cancelled)
+                result = (selections, "")
+            except (OSError, ValueError) as exc:
+                result = (None, str(exc))
+            if not self._selection_stop.is_set():
+                self.bridge.selection_ready.emit(result)
+
+        self._selection_pool.submit(scan)
+
+    @Slot(object)
+    def finish_selection(self, result: tuple[list[Selection] | None, str]) -> None:
+        if self._closing:
+            return
+        self._selection_pending = False
+        selections, error = result
+        if selections is None:
+            self.selection_error.setText(f"Could not add the selection. {error}")
+            self.selection_error.show()
+        else:
+            self.selection_error.hide()
+            self._selections = selections
+            self.paths = [selection.path for selection in selections]
+            self.file_list.clear()
+            for selection in selections:
                 item = QListWidgetItem()
-                item.setData(Qt.UserRole, str(path.resolve()))
-                row = FileRow(path)
+                item.setData(Qt.UserRole, str(selection.path))
+                row = FileRow(selection)
                 row.remove_requested.connect(self.remove_path)
                 item.setSizeHint(row.sizeHint())
                 self.file_list.addItem(item)
                 self.file_list.setItemWidget(item, row)
-                existing.add(str(path.resolve()))
-        self.file_list.sync_empty_state()
-        if self.paths:
-            self.status.setText("Files ready. Click a nearby device to send.")
+            self.file_list.sync_empty_state()
+        self._scan_selection()
         self.refresh_nearby_devices()
 
     def pick_files(self) -> None:
         files, _ = QFileDialog.getOpenFileNames(self, "Choose files")
         self.add_paths([Path(value) for value in files])
+
+    def pick_folder(self) -> None:
+        directory = QFileDialog.getExistingDirectory(self, "Choose a folder")
+        if directory:
+            self.add_paths([Path(directory)])
 
     @Slot()
     def edit_profile(self) -> None:
@@ -853,7 +920,7 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def remove_path(self, path_key: str) -> None:
-        if self.workflow_active or self.receiving:
+        if self.workflow_active or self.receiving or self._selection_pending:
             return
         row = next((index for index in range(self.file_list.count())
                     if self.file_list.item(index).data(Qt.UserRole) == path_key), -1)
@@ -861,6 +928,7 @@ class MainWindow(QMainWindow):
             return
         self.file_list.takeItem(row)
         self.paths.pop(row)
+        self._selections.pop(row)
         self.file_list.sync_empty_state()
         self.refresh_nearby_devices()
 
@@ -1079,13 +1147,14 @@ class MainWindow(QMainWindow):
 
     def set_busy(self, busy: bool) -> None:
         self.devices.setEnabled(not busy)
-        self.file_list.setEnabled(not busy)
+        self.drop_zone.setEnabled(not busy)
         self.edit_profile_button.setEnabled(not busy)
         self.refresh_button.setEnabled(not busy and not self.refresh_in_progress)
         self.cancel_button.setVisible(busy)
         self.cancel_button.setEnabled(busy)
         self.status.setVisible(not busy and not self.receive_details.isVisible())
         if busy:
+            self._cancel_requested = False
             self._panel_mode = "active"
             self._transfer_title_row.setStretch(0, 1)
             self._transfer_title_row.setStretch(2, 0)
@@ -1093,15 +1162,21 @@ class MainWindow(QMainWindow):
             self.receive_file_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             self.downloads_button.hide()
             self.receive_details.show()
-            self.progress.show()
-            self.final_state_label.hide()
+            self.progress.hide()
+            self.final_state_label.setText("Connecting…")
+            self.final_state_label.show()
             self.dismiss_button.hide()
             self.open_folder_button.hide()
-            if self.receive_file_label.text() in ("", "Transfer status"):
-                names = [path.name for path in self.paths if isinstance(path, Path)]
-                self.receive_file_label.setText(names[0] if len(names) == 1 else
-                                                f"{len(names)} files" if names else "Transfer")
+            names = (self._receive_info.get("files", ()) if self.receiving else
+                     [path.name for path in self.paths if isinstance(path, Path)])
+            self.receive_file_label.setText(names[0] if len(names) == 1 else
+                                            f"{len(names)} items" if names else "Transfer")
+            self.receive_file_label.setToolTip(", ".join(names))
             self.transfer_context_label.setText(self._transfer_context())
+            self.transfer_context_label.show()
+            self.receive_summary_label.hide()
+            self.receive_rate_label.hide()
+            self.transfer_duration_label.hide()
         self.update_receive_status("busy" if busy else "ready")
         self.receive_status.setVisible(not busy)
 
@@ -1116,26 +1191,47 @@ class MainWindow(QMainWindow):
         self.status.setText(message)
         if message.startswith("LAN discovery unavailable:") and hasattr(self, "notification_area"):
             self._set_notification("discovery", "Nearby discovery is unavailable. Check your network.")
-        if self.workflow_active or self.receiving:
-            if "waiting for the receiver to accept" in message.lower():
-                self.final_state_label.setText("Waiting for approval…")
-                self.final_state_label.show()
-            elif self.final_state_label.text() == "Waiting for approval…":
-                self.final_state_label.hide()
+        elif message.startswith("Incoming connection failed:"):
+            self._set_notification("incoming", "An incoming connection failed. Ask the sender to retry.")
+
+    def _matches_transfer(self, direction: str, transfer_id: str) -> bool:
+        if direction == "send":
+            return self.workflow_active and transfer_id == self._send_transfer_id
+        return self.receiving and transfer_id == self._receive_transfer_id
+
+    @Slot(object)
+    def update_transfer_activity(self, activity: TransferActivity) -> None:
+        if self._cancel_requested or not self._matches_transfer(activity.direction, activity.transfer_id):
+            return
+        if activity.method:
+            self.set_transfer_transport(activity.method)
+        message = {
+            TransferPhase.MANIFEST: "Preparing files and checksums…",
+            TransferPhase.CONNECT: "Connecting…",
+            TransferPhase.APPROVAL: ("Waiting for receiver approval…" if activity.direction == "send"
+                                     else "Waiting for your approval…"),
+            TransferPhase.STREAM: "Transferring…",
+            TransferPhase.VERIFY: "Verifying…",
+        }[activity.phase]
+        self.final_state_label.setText(message)
 
     @Slot()
     def cancel_transfer(self) -> None:
         if not self.workflow_active and not self.receiving:
             return
         self.cancel_button.setEnabled(False)
-        self.status.setText("Canceling transfer…")
+        self._cancel_requested = True
+        self.final_state_label.setText("Cancelling…")
         if getattr(self, "_waiting_lan", False) or getattr(self, "_preflight_pending", False):
             self._preflight_pending = False
             self._finish_waiting_transfer("Cancelled", "Network wait cancelled")
             return
         network_active = self.network.cancel_active_transfer()
         if not network_active:
-            self.reset_workflow()
+            if self.workflow_active:
+                self._finish_waiting_transfer("Cancelled", "")
+            else:
+                self._finish_receive_connection("Cancelled")
 
     def update_receive_status(self, state: str) -> None:
         if state == "ready":
@@ -1156,7 +1252,7 @@ class MainWindow(QMainWindow):
     @Slot(QListWidgetItem)
     def device_clicked(self, item: QListWidgetItem) -> None:
         radio_id = item.data(Qt.UserRole)
-        if not radio_id or self.workflow_active or self.receiving:
+        if not radio_id or self.workflow_active or self.receiving or self._selection_pending:
             return
         if not self.paths:
             self.status.setText("Drop or add files before selecting a device.")
@@ -1205,17 +1301,21 @@ class MainWindow(QMainWindow):
         try:
             self.radio.connect_wifi_direct(radio_id, self.attempt_id)
         except RuntimeError as exc:
-            self.status.setText(f"Connection failed: {exc}")
-            self.reset_workflow()
+            self._finish_waiting_transfer("Failed", str(exc))
 
     def _send_lan_route(self, peer: DiscoveredPeer) -> None:
         self._active_lan_route = peer
         if self.selected_endpoint is not None:
             self.selected_endpoint.setdefault("lan_attempted", set()).add((peer.host, peer.port))
+        self._start_send(peer, peer.local_interface)
+
+    def _start_send(self, peer: DiscoveredPeer, local_address: str | None) -> None:
+        self._send_transfer_id = uuid.uuid4().hex
         self.network.send_files(peer, list(self.paths), expected_public_key=peer.public_key,
-                                local_address=peer.local_interface)
+                                local_address=local_address, transfer_id=self._send_transfer_id)
 
     def _start_transfer_preflight(self, route: DiscoveredPeer) -> None:
+        self.final_state_label.setText("Connecting…")
         self._preflight_pending = True
         self._active_lan_route = route
         self.status.setText("Checking device availability...")
@@ -1253,7 +1353,9 @@ class MainWindow(QMainWindow):
         self.pending_radio_id = radio_id
         self.selected_endpoint = dict(peer)
         self.send_started = False
+        self._send_transfer_id = None
         self.set_transfer_transport(None)
+        self.final_state_label.setText("Connecting…")
         self.status.setText("LAN unavailable; trying Wi-Fi Direct...")
         return True
 
@@ -1292,6 +1394,7 @@ class MainWindow(QMainWindow):
                 and route.interface_index == approved[(route.host, route.port)][0].interface_index]
 
     def _wait_for_lan_route(self) -> None:
+        self._send_transfer_id = None
         self._waiting_lan = True
         self._waiting_lan_deadline = time.monotonic() + 35
         cables = [state for state in adapter_states() if state.physical and state.interface_type == 6]
@@ -1302,6 +1405,7 @@ class MainWindow(QMainWindow):
         else:
             message = "Finding device..."
         self.status.setText(message)
+        self.final_state_label.setText(f"Connecting · {message.rstrip('.')}")
         if hasattr(self, "_verification_pool"):
             self._schedule_peer_verifications()
 
@@ -1327,7 +1431,7 @@ class MainWindow(QMainWindow):
 
     def _finish_waiting_transfer(self, state: str, reason: str) -> None:
         files = tuple(path.name for path in self.paths if isinstance(path, Path))
-        total = sum(path.stat().st_size for path in self.paths if isinstance(path, Path) and path.exists())
+        total = sum(selection.size for selection in self._selections)
         elapsed = (time.monotonic() - self.send_started_at
                    if self.send_started_at is not None else None)
         self._show_final_transfer(direction="send", state=state,
@@ -1395,10 +1499,13 @@ class MainWindow(QMainWindow):
             if event["accepted"]:
                 self.reset_transfer_details()
                 self.receiving = True
+                self._receive_info = {"sender_name": event.get("name")}
                 self.incoming_radio_id = event.get("id")
+                self._incoming_request_id = event.get("request_id")
                 if self.scan_timer:
                     self.scan_timer.stop()
                 self.set_busy(True)
+                self.set_transfer_transport(TransportMethod.WIFI_DIRECT)
                 self.progress.setRange(0, 0)
                 self.status.setText(f"Connecting incoming sender {event.get('name')}...")
                 logger.info("Accepted incoming Wi-Fi Direct request from %s; waiting for Windows endpoint", event.get("name"))
@@ -1425,6 +1532,8 @@ class MainWindow(QMainWindow):
         elif kind in ("wifi_direct_error", "error", "fatal"):
             if event.get("attempt_id") and event["attempt_id"] != self.attempt_id:
                 return
+            if event.get("request_id") and event["request_id"] != self._incoming_request_id:
+                return
             if kind == "fatal":
                 self.radio_ready = False
                 self.radio_peers.clear()
@@ -1434,18 +1543,25 @@ class MainWindow(QMainWindow):
                 self.status.setText("Wi-Fi Direct unavailable. LAN and Ethernet remain available."
                                     if kind == "fatal" else
                                     f"{event.get('phase', 'Radio')}: {event.get('message', 'Connection failed')}")
-                if self.workflow_active:
-                    self.reset_workflow()
+                if self.workflow_active and not self.send_started:
+                    self._finish_waiting_transfer("Failed", str(event.get("message") or "Wi-Fi Direct connection failed"))
+                elif (self.receiving and not self.receive_offer_active
+                      and (event.get("request_id") or kind == "fatal")):
+                    self._finish_receive_connection("Failed", str(event.get("message") or "Wi-Fi Direct connection failed"))
         elif kind == "wifi_direct_connection_status" and event.get("status") == "DISCONNECTED":
+            if ((event.get("request_id") and event["request_id"] != self._incoming_request_id)
+                    or (event.get("attempt_id") and event["attempt_id"] != self.attempt_id)):
+                return
             self.network.clear_links()
             # Active socket operations report their own error with the transfer phase.
-            if self.receiving and not self.receive_offer_active and event.get("id") == self.incoming_radio_id:
-                self.status.setText("Sender disconnected. Waiting for another connection.")
-                self.reset_workflow()
+            if self.receiving and not self.receive_offer_active and (
+                event.get("request_id") or event.get("id") == self.incoming_radio_id
+            ):
+                self._finish_receive_connection("Failed", "Sender disconnected before offering files")
 
     def refresh_nearby_devices(self, *_args) -> None:
         self.devices.clear()
-        files_ready = bool(self.paths)
+        files_ready = bool(self.paths) and not self._selection_pending
         self.device_instruction.setText("Nearby devices")
         self.device_instruction.setStyleSheet("font-weight: 650;")
         trusted_by_id = {peer["device_id"]: peer for peer in self.store.peers()}
@@ -1834,10 +1950,12 @@ class MainWindow(QMainWindow):
         if ":" in event.get("remote_address", ""):
             return
         if not event.get("attempt_id"):
-            if self.receiving:
+            if self.receiving and not self.receive_offer_active and (
+                event.get("request_id") == self._incoming_request_id
+                and (self._incoming_request_id or self.incoming_radio_id == event.get("id"))
+            ):
                 self.network.register_link(event["local_address"], event["remote_address"])
-                self.status.setText("Wi-Fi Direct connected. Waiting for the sender's file offer...")
-                QTimer.singleShot(330000, lambda endpoint=self.incoming_radio_id: self.incoming_offer_timeout(endpoint))
+                QTimer.singleShot(330000, lambda info=self._receive_info: self.incoming_offer_timeout(info))
             return
         if (not self.workflow_active or event.get("attempt_id") != self.attempt_id
                 or self.send_started or event.get("id", "").casefold() != self.pending_radio_id.casefold()):
@@ -1847,8 +1965,7 @@ class MainWindow(QMainWindow):
         peer = self.selected_endpoint
         trusted = self.store.peer(peer["device_id"])
         if trusted and (trusted["blocked"] or trusted["public_key"] != peer["public_key"]):
-            self.status.setText("Device blocked or its identity changed. Transfer stopped.")
-            self.reset_workflow()
+            self._finish_waiting_transfer("Failed", "Device blocked or its identity changed")
             return
         self.pending_peer = DiscoveredPeer(
             f"radio:{self.pending_radio_id}", event["remote_address"], int(peer["port"]),
@@ -1856,15 +1973,21 @@ class MainWindow(QMainWindow):
             transport=Transport.WIFI_DIRECT, capabilities=frozenset({"lan", "wifi_direct"}),
         )
         self.send_started = True
-        self.network.send_files(self.pending_peer, list(self.paths),
-                                expected_public_key=peer["public_key"], local_address=event["local_address"])
+        self._start_send(self.pending_peer, event["local_address"])
 
 
 
-    def incoming_offer_timeout(self, endpoint: str) -> None:
-        if self.receiving and not self.receive_offer_active and self.incoming_radio_id == endpoint:
-            self.status.setText("No file offer arrived within 5 minutes. Ask the sender to retry.")
-            self.reset_workflow()
+    def incoming_offer_timeout(self, info: dict) -> None:
+        if self.receiving and not self.receive_offer_active and self._receive_info is info:
+            self._finish_receive_connection("Failed", "No file offer arrived. Ask the sender to retry")
+
+    def _finish_receive_connection(self, state: str, reason: str = "") -> None:
+        self._show_final_transfer(
+            direction="receive", state=state, peer_name=self._receive_info.get("sender_name") or "nearby device",
+            files=(), total_bytes=0, transferred_bytes=0, elapsed_seconds=None,
+            stream_seconds=None, method=TransportMethod.WIFI_DIRECT.value, reason=reason,
+        )
+        self.reset_workflow()
 
     @Slot(object)
     def confirm_transfer(self, request: Request) -> None:
@@ -1872,20 +1995,22 @@ class MainWindow(QMainWindow):
             request.event.set()
             return
         peer, files = request.payload
-        self.receiving = True
-        self.receive_offer_active = True
-        self.set_busy(True)
-        self.status.setText(f"Awaiting your approval for files from {peer['name']}.")
-        descriptions = "\n".join(
-            f"• {item['name']} — {_readable_size(int(item['size']))}" for item in files
-        )
+        if not self._matches_transfer("receive", peer["transfer_id"]):
+            request.event.set()
+            return
+        roots = self._receive_info["files"]
+        descriptions = "\n".join(f"• {name}" for name in roots[:12])
+        if len(roots) > 12:
+            descriptions += f"\n…and {len(roots) - 12} more"
+        count = len(files)
         total = _readable_size(sum(int(item["size"]) for item in files))
         dialog = QMessageBox(self)
         dialog.setWindowTitle("Incoming files")
         dialog.setIcon(QMessageBox.Question)
+        dialog.setTextFormat(Qt.PlainText)
         dialog.setText(
             f"{peer['name']} wants to send:\n\n{descriptions}\n\n"
-            f"Total: {total}\nSave to Downloads?"
+            f"{count} {'file' if count == 1 else 'files'} · {total}\nSave to Downloads?"
         )
         accept_button = dialog.addButton("Accept", QMessageBox.AcceptRole)
         dialog.addButton("Deny", QMessageBox.RejectRole)
@@ -1897,31 +2022,27 @@ class MainWindow(QMainWindow):
         if dialog.clickedButton() is accept_button and not request.event.is_set():
             downloads = QStandardPaths.writableLocation(QStandardPaths.DownloadLocation)
             destination = Path(downloads) if downloads else Path.home() / "Downloads"
-            destination.mkdir(parents=True, exist_ok=True)
             request.result = TransferApproval(str(destination), always_accept.isChecked())
-            self.status.setText("Accepted. Receiving files into Downloads...")
-        else:
-            self.status.setText("Transfer declined.")
         request.event.set()
 
     @Slot(object)
     def update_progress(self, progress) -> None:
+        if not self._matches_transfer(progress.direction, progress.transfer_id):
+            return
         self._last_progress = progress
         displayed_percent = min(progress.percent, 99)
         self.progress.setRange(0, 100)
         self.progress.setValue(displayed_percent)
-        self.receive_file_label.setText(progress.current_file if progress.total_files == 1 else
-                                        f"{progress.total_files} files")
-        self.receive_file_label.setToolTip(progress.current_file)
-        self.transfer_context_label.setText(self._transfer_context())
         self.receive_summary_label.setText(
             f"{_readable_size(progress.bytes_transferred)} / {_readable_size(progress.total_bytes)}"
+            + (f"  ·  {progress.files_completed}/{progress.total_files} files" if progress.total_files > 1 else "")
         )
-        speed = (_readable_size(progress.bytes_per_second) + "/s"
-                 if progress.bytes_per_second > 0 else "Calculating speed…")
+        speed = (_readable_size(progress.bytes_per_second) + "/s" if progress.bytes_per_second > 0 else "")
         self.receive_rate_label.setText(speed)
         self.transfer_duration_label.setText(_readable_duration(progress.eta_seconds))
-        self.final_state_label.hide()
+        self.receive_summary_label.show()
+        self.receive_rate_label.setVisible(bool(speed))
+        self.transfer_duration_label.setVisible(progress.eta_seconds is not None)
         self.progress.show()
         self.receive_details.show()
 
@@ -1948,13 +2069,17 @@ class MainWindow(QMainWindow):
         self.receive_file_label.setText("Transfer status")
         self.receive_file_label.setMaximumWidth(
             self.receive_file_label.fontMetrics().horizontalAdvance("Transfer status") + 2)
-        self.transfer_context_label.setText("No active transfers")
+        self.transfer_context_label.hide()
         self.receive_summary_label.setText(f"Sent {_readable_size(self._session_bytes['send'])}")
         self.receive_rate_label.setText(f"Received {_readable_size(self._session_bytes['receive'])}")
         self.transfer_duration_label.clear()
+        self.receive_summary_label.show()
+        self.receive_rate_label.show()
+        self.transfer_duration_label.hide()
         self.progress.hide()
         self.cancel_button.hide()
-        self.final_state_label.hide()
+        self.final_state_label.setText("Idle")
+        self.final_state_label.show()
         self.dismiss_button.hide()
         self.open_folder_button.hide()
         self.transport_badge.setText("Starting")
@@ -1991,7 +2116,7 @@ class MainWindow(QMainWindow):
         icon.set_color(QColor(color))
         self.notification_icon.setPixmap(icon.pixmap(18, 18))
         self.notification_action.setText("Network help" if sys.platform == "win32" else "Retry")
-        self.notification_action.setVisible(key != "keychain")
+        self.notification_action.setVisible(key not in ("keychain", "incoming"))
         self.notification_area.show()
 
     def _clear_notification(self) -> None:
@@ -2025,15 +2150,15 @@ class MainWindow(QMainWindow):
     def _show_final_transfer(self, *, direction: str, state: str, peer_name: str,
                              files: tuple[str, ...], total_bytes: int, transferred_bytes: int,
                              elapsed_seconds: float | None, stream_seconds: float | None,
-                             method: str | None, reason: str = "", destination: str = "") -> None:
+                             method: str | None, reason: str = "", destination: str = "",
+                             file_count: int | None = None) -> None:
         self._panel_mode = "result"
         self._transfer_title_row.setStretch(0, 1)
         self._transfer_title_row.setStretch(2, 0)
         self.receive_file_label.setMaximumWidth(16777215)
         self.receive_file_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.downloads_button.hide()
-        if "winerror" in reason.lower() or "traceback" in reason.lower():
-            reason = "Transfer failed. Check the connection and try again."
+        reason = " ".join(reason.split())[:360]
         if method in {item.value for item in TransportMethod}:
             self.set_transfer_transport(method)
         if total_bytes:
@@ -2044,26 +2169,30 @@ class MainWindow(QMainWindow):
             percent = min(percent, 99)
         self.progress.setRange(0, 100)
         self.progress.setValue(percent)
-        self.progress.hide()
-        file_word = "file" if len(files) == 1 else "files"
-        name = files[0] if len(files) == 1 else f"{len(files)} {file_word}"
+        self.progress.setVisible(state == "Completed" or stream_seconds is not None)
+        name = files[0] if len(files) == 1 else f"{len(files)} items" if files else "Transfer"
         verb = "Sent" if direction == "send" else "Received"
         relation = "to" if direction == "send" else "from"
         self.receive_file_label.setText(name)
         self.receive_file_label.setToolTip(", ".join(files))
-        self.transfer_context_label.clear()
-        self.receive_summary_label.setText(
-            _readable_size(total_bytes) if state == "Completed" else
-            f"{_readable_size(transferred_bytes)} / {_readable_size(total_bytes)} ({percent}%)"
-        )
+        self.transfer_context_label.setText(f"{verb} {relation} {peer_name}")
+        self.transfer_context_label.show()
+        summary = (_readable_size(total_bytes) if state == "Completed" else
+                   f"{_readable_size(transferred_bytes)} / {_readable_size(total_bytes)}")
+        if file_count is not None and file_count != len(files):
+            summary += f"  ·  {file_count} {'file' if file_count == 1 else 'files'}"
+        self.receive_summary_label.setText(summary)
         speed = (_readable_size(transferred_bytes / stream_seconds) + "/s"
-                 if stream_seconds and stream_seconds > 0 else "unavailable")
-        duration = _readable_elapsed(stream_seconds) if stream_seconds is not None else "unavailable"
-        self.receive_rate_label.setText(f"Avg {speed}")
+                 if stream_seconds and stream_seconds > 0 else "")
+        duration = _readable_elapsed(stream_seconds) if stream_seconds is not None else ""
+        self.receive_rate_label.setText(f"Avg {speed}" if speed else "")
         self.transfer_duration_label.setText(duration)
+        self.receive_summary_label.setVisible(bool(files or total_bytes))
+        self.receive_rate_label.setVisible(bool(speed))
+        self.transfer_duration_label.setVisible(bool(duration))
         icon = {"Completed": "✓", "Failed": "✕", "Cancelled": "–", "Declined": "–"}.get(state, "–")
-        title = (f"{verb} {relation} {peer_name}" if state == "Completed" else
-                 f"{state}: {reason}" if reason else state)
+        redundant = reason.casefold().replace("canceled", "cancelled").rstrip(".") == f"transfer {state.lower()}"
+        title = f"{state}: {reason}" if reason and not redundant else state
         self.final_state_label.setText(f"{icon} {title}")
         dark_theme = self.palette().color(QPalette.Base).lightness() < 128
         color = (("#86efac" if dark_theme else "#15803d") if state == "Completed" else
@@ -2080,22 +2209,30 @@ class MainWindow(QMainWindow):
         self.status.hide()
 
     @Slot(object)
-    def begin_receive(self, offer_info=None) -> None:
-        if self.workflow_active:
+    def begin_receive(self, offer_info: dict) -> None:
+        transfer_id = offer_info["transfer_id"]
+        if self._closing or self.workflow_active or self._receive_transfer_id or transfer_id in self._retired_receives:
             return
         self.reset_transfer_details()
-        self.set_transfer_transport(None)
-        self._receive_info = offer_info or {}
+        self.set_transfer_transport(offer_info.get("method"))
+        self._receive_info = offer_info
+        self._receive_transfer_id = transfer_id
         self._receive_started_at = time.monotonic()
         self.receiving = True
+        self.receive_offer_active = True
         self.set_busy(True)
 
     @Slot(object)
     def finish_receive(self, completion=None) -> None:
-        if (completion is not None and getattr(completion, "status", "completed") == "completed"
-                and getattr(completion, "transfer_id", "")):
-            if not self._record_session_transfer("receive", completion.transfer_id, completion.received_bytes):
-                return
+        if completion is None:
+            return
+        transfer_id = completion.transfer_id
+        if completion.status == "completed":
+            counted = self._record_session_transfer("receive", transfer_id, completion.received_bytes)
+            if counted and self._panel_mode == "idle":
+                self.receive_rate_label.setText(f"Received {_readable_size(self._session_bytes['receive'])}")
+        if not self._matches_transfer("receive", transfer_id):
+            return
         if self.receiving:
             self.reset_workflow(reset_link=False)
         if completion is not None:
@@ -2114,18 +2251,24 @@ class MainWindow(QMainWindow):
                 elapsed_seconds=elapsed, stream_seconds=getattr(completion, "stream_seconds", None),
                 method=getattr(completion, "method", None), reason=getattr(completion, "reason", ""),
                 destination=getattr(completion, "destination", ""),
+                file_count=getattr(completion, "file_count", None),
             )
 
     @Slot(bool)
     def finish_transfer(self, succeeded: bool) -> None:
         if succeeded:
             self.paths.clear()
+            self._selections.clear()
             self.file_list.clear()
         self.reset_workflow()
 
     @Slot(object)
     def finish_transfer_result(self, result) -> None:
-        if getattr(self, "_network_retry_pending", False) and getattr(result, "cancelled", False):
+        if not self._matches_transfer("send", result.transfer_id):
+            return
+        self._send_transfer_id = None
+        if (self._network_retry_pending and getattr(result, "cancelled", False)
+                and not self._cancel_requested):
             self._network_retry_pending = False
             self._wait_for_lan_route()
             return
@@ -2137,7 +2280,7 @@ class MainWindow(QMainWindow):
             recipient = (self.selected_endpoint or {}).get("name", "nearby device")
             total = getattr(result, "total_bytes", None)
             if total is None:
-                total = sum(path.stat().st_size for path in self.paths if isinstance(path, Path))
+                total = sum(selection.size for selection in self._selections)
             files = tuple(getattr(result, "files", ()) or (path.name for path in self.paths))
             elapsed = getattr(result, "elapsed_seconds", None)
             if elapsed is None and getattr(self, "send_started_at", None) is not None:
@@ -2148,6 +2291,7 @@ class MainWindow(QMainWindow):
                 transferred_bytes=getattr(result, "transferred_bytes", total),
                 elapsed_seconds=elapsed, stream_seconds=getattr(result, "stream_seconds", None),
                 method=getattr(result, "method", None),
+                file_count=getattr(result, "file_count", None),
             )
             self.finish_transfer(True)
             return
@@ -2182,16 +2326,17 @@ class MainWindow(QMainWindow):
                 and len(self.selected_endpoint.get("lan_attempted", set())) < 4):
             self._wait_for_lan_route()
             return
-        if self.selected_endpoint and self.selected_endpoint.get("route") == "lan":
-            if getattr(result, "may_fallback", False):
-                logger.warning("LAN transfer failed after available routes device=%s: %s",
-                               self.selected_endpoint.get("device_id"), getattr(result, "message", ""))
+        if (getattr(result, "may_fallback", False) and self.selected_endpoint
+                and self.selected_endpoint.get("route") == "lan"):
+            logger.warning("LAN transfer failed after available routes device=%s: %s",
+                           self.selected_endpoint.get("device_id"), getattr(result, "message", ""))
             self._network_problem = True
             if hasattr(self, "network_setup_button"):
                 self.network_setup_button.setToolTip("Network setup needed")
             self.status.setText("Could not reach this device on the LAN. Check the cable, IPv4 address, and network route.")
         phase = getattr(getattr(result, "phase", None), "value", getattr(result, "phase", ""))
-        declined = phase == "receiver_approval" and "declin" in str(getattr(result, "message", "")).lower()
+        declined = getattr(result, "declined", False) or (
+            phase == "receiver_approval" and getattr(result, "message", "") == "Transfer declined")
         self._show_sender_failure(result, "Declined" if declined else "Failed")
         self.finish_transfer(False)
 
@@ -2204,17 +2349,20 @@ class MainWindow(QMainWindow):
         if elapsed is None and getattr(self, "send_started_at", None) is not None:
             elapsed = time.monotonic() - self.send_started_at
         reason = str(getattr(result, "message", ""))
-        if "winerror" in reason.lower() or "traceback" in reason.lower():
-            reason = "Connection failed. Check the other device and try again."
         self._show_final_transfer(
             direction="send", state=state,
             peer_name=(self.selected_endpoint or {}).get("name", "nearby device"),
             files=files, total_bytes=total, transferred_bytes=transferred,
             elapsed_seconds=elapsed, stream_seconds=getattr(result, "stream_seconds", None),
             method=getattr(result, "method", None), reason=reason,
+            file_count=getattr(result, "file_count", None),
         )
 
     def reset_workflow(self, reset_link: bool = True) -> None:
+        self._send_transfer_id = None
+        if self._receive_transfer_id:
+            self._retired_receives.add(self._receive_transfer_id)
+        self._receive_transfer_id = None
         self._waiting_lan = False
         self._preflight_pending = False
         self._network_retry_pending = False
@@ -2227,6 +2375,7 @@ class MainWindow(QMainWindow):
         self.pending_peer = None
         self.receiving = False
         self.incoming_radio_id = None
+        self._incoming_request_id = None
         self.receive_offer_active = False
         self.attempt_id = None
         self.selected_endpoint = None
@@ -2261,6 +2410,8 @@ class MainWindow(QMainWindow):
         if sys.platform == "win32":
             self.network_setup_timer.stop()
         self._verification_pool.shutdown(wait=False, cancel_futures=True)
+        self._selection_stop.set()
+        self._selection_pool.shutdown(wait=False, cancel_futures=True)
         if self.radio:
             try:
                 self.radio.close()
@@ -2288,6 +2439,8 @@ class MainWindow(QMainWindow):
                     logger.exception("LAN refresh failed during shutdown")
             logger.debug("Waiting for readiness workers")
             await finish_worker("readiness workers", self._verification_pool.shutdown,
+                                wait=True, cancel_futures=True)
+            await finish_worker("file selection worker", self._selection_pool.shutdown,
                                 wait=True, cancel_futures=True)
             logger.debug("Waiting for startup workers")
             await finish_worker("mDNS startup", self._discovery_start_thread.join, 10)

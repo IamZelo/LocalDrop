@@ -4,10 +4,14 @@ import time
 import unittest
 import hashlib
 import base64
+import os
+import socket
+import subprocess
 import uuid
 from pathlib import Path
 from unittest.mock import ANY, Mock, call, patch
 from radio_test_support import Peer, load
+from secure_share.transfer_paths import Directory, SourceFile
 
 network = load("network")
 
@@ -380,3 +384,310 @@ class NetworkTransferTests(unittest.TestCase):
         self.assertEqual(completion.transfer_id, offer["transfer_id"])
         self.assertEqual(completion.status, "completed")
         self.manager.callbacks.accept_transfer.assert_not_called()
+
+    def _exchange(self, sources, destination):
+        """Run both transfer workers over real frames with an authorized, pre-wrapped socket."""
+        sender_socket, receiver_socket = socket.socketpair()
+        self.addCleanup(sender_socket.close)
+        self.addCleanup(receiver_socket.close)
+        raw = Mock()
+        raw.getsockname.return_value = ("192.168.1.2", 43123)
+        receiver = object.__new__(network.NetworkManager)
+        receiver.running = True
+        receiver._link_condition = threading.Condition()
+        receiver._authorizations = {
+            ("192.168.1.4", "session"): network.RouteAuthorization(
+                "192.168.1.4", network.Transport.LAN, "session", time.monotonic() + 30)
+        }
+        receiver._receive_lock = threading.Lock()
+        receiver._transfer_state_lock = threading.Lock()
+        receiver._worker_lock = threading.Lock()
+        receiver._clients = set()
+        receiver._server_context = Mock()
+        receiver._server_context.wrap_socket.return_value = receiver_socket
+        receiver.store = Mock()
+        receiver.store.peer.return_value = None
+        receiver.callbacks = Mock()
+        receiver.callbacks.accept_transfer.return_value = network.TransferApproval(str(destination))
+        self.manager._connect.return_value = sender_socket
+        thread = threading.Thread(target=receiver._handle_client, args=(raw, ("192.168.1.4", 52000)))
+        thread.start()
+        try:
+            with patch.object(self.manager, "_start_worker", side_effect=lambda work, _name: work()):
+                self.manager.send_files(self.peer, sources, expected_public_key="key")
+        finally:
+            sender_socket.close()
+            thread.join(5)
+        self.assertFalse(thread.is_alive())
+        result = self.manager.callbacks.result_finished.call_args.args[0]
+        self.assertTrue(result.succeeded, result.message)
+        completion = receiver.callbacks.receive_finished.call_args.args[0]
+        self.assertEqual(completion.status, "completed", completion.reason)
+        return result, completion, receiver
+
+    def test_v1_real_frames_keep_flat_destination_and_report_actual_phases(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "Example.txt"
+            source.write_bytes(b"ordinary file")
+            destination = root / "downloads"
+            destination.mkdir()
+            (destination / "example.txt").write_bytes(b"existing")
+            result, completion, receiver = self._exchange([source], destination)
+            self.assertEqual((destination / "Example (1).txt").read_bytes(), b"ordinary file")
+            self.assertEqual((destination / "example.txt").read_bytes(), b"existing")
+        self.assertEqual(result.transferred_bytes, completion.received_bytes)
+        phases = [item.args[0].phase for item in self.manager.callbacks.activity.call_args_list]
+        self.assertEqual([phase.name for phase in phases], ["MANIFEST", "CONNECT", "APPROVAL", "STREAM", "VERIFY"])
+        phases = [item.args[0].phase for item in receiver.callbacks.activity.call_args_list]
+        self.assertEqual([phase.name for phase in phases], ["APPROVAL", "STREAM", "VERIFY"])
+
+    def test_single_empty_folder_uses_no_file_frames(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tree = root / "Empty"
+            (tree / "Nested").mkdir(parents=True)
+            result, completion, receiver = self._exchange([tree], root / "downloads")
+            self.assertTrue((Path(completion.destination) / "Empty" / "Nested").is_dir())
+        self.assertEqual((result.transferred_bytes, completion.received_bytes, completion.file_count), (0, 0, 0))
+        receiver.callbacks.progress.assert_not_called()
+
+    def test_mixed_folders_preserve_names_empty_directories_and_collisions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            alpha, beta = root / "Alpha", root / "Beta"
+            (alpha / "left" / "empty").mkdir(parents=True)
+            (alpha / "right").mkdir()
+            beta.mkdir()
+            loose = root / "Loose.txt"
+            payloads = {
+                "Alpha/left/été.txt": b"left", "Alpha/right/été.txt": b"right",
+                "Beta/報告.txt": b"other folder", "Loose.txt": b"loose",
+            }
+            for name, payload in payloads.items():
+                (root / name).write_bytes(payload)
+            destination = root / "downloads"
+            (destination / "received files").mkdir(parents=True)
+            (destination / "received files" / "keep.txt").write_bytes(b"untouched")
+            result, completion, _ = self._exchange([alpha, beta, loose, alpha / "left", loose], destination)
+            received = Path(completion.destination)
+            self.assertEqual(received.name, "Received files (1)")
+            self.assertTrue((received / "Alpha" / "left" / "empty").is_dir())
+            for name, payload in payloads.items():
+                self.assertEqual((received / name).read_bytes(), payload)
+            self.assertEqual((destination / "received files" / "keep.txt").read_bytes(), b"untouched")
+        total = sum(map(len, payloads.values()))
+        self.assertEqual((completion.file_count, completion.total_bytes, completion.received_bytes),
+                         (len(payloads), total, total))
+        self.assertEqual(result.transferred_bytes, total)
+        self.assertEqual(set(result.files), {"Alpha", "Beta", "Loose.txt"})
+
+    def test_legacy_peer_never_receives_folder_offer_or_data(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(network.threading, "Thread", InlineThread), \
+                    patch.object(network, "recv_frame", side_effect=ConnectionError("peer disconnected")), \
+                    patch.object(network, "send_control") as controls, patch.object(network, "send_chunk") as chunks:
+                self.manager.send_files(self.peer, [Path(directory)], expected_public_key="key")
+        controls.assert_called_once_with(self.sock, {"type": "capability_query", "capability": network.FOLDER_CAPABILITY})
+        chunks.assert_not_called()
+        result = self.manager.callbacks.result_finished.call_args.args[0]
+        self.assertFalse(result.offer_sent)
+        self.assertIn("folder support", result.message)
+
+    def test_changed_source_after_offer_reports_failure_and_sends_no_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "changing.txt"
+            source.write_bytes(b"original")
+
+            def approve_and_change(_sock):
+                source.write_bytes(b"new content")
+                return "json", {"accepted": True}
+
+            with patch.object(network.threading, "Thread", InlineThread), \
+                    patch.object(network, "recv_frame", side_effect=approve_and_change), \
+                    patch.object(network, "send_chunk") as chunks:
+                self.manager.send_files(self.peer, [source], expected_public_key="key")
+        chunks.assert_not_called()
+        result = self.manager.callbacks.result_finished.call_args.args[0]
+        self.assertFalse(result.succeeded)
+        self.assertIn("Source file changed", result.message)
+
+    def test_malicious_tree_is_rejected_before_receiver_approval_or_writes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory) / "unused"
+            self.manager.callbacks.accept_transfer.return_value = network.TransferApproval(str(destination))
+            offer = {
+                "type": "offer", "version": 2, "transfer_id": uuid.uuid4().hex,
+                "sender": {"device_id": "sender", "name": "Sender", "public_key": "public"},
+                "time": int(time.time()), "signature": "signature", "directories": ["Tree"],
+                "files": [{"name": "Tree/../../escaped.txt", "size": 1, "sha256": "a" * 64}],
+            }
+            self.assertIsNone(self.manager._receive_files(self.sock, offer))
+            self.assertFalse(destination.exists())
+        self.manager.callbacks.accept_transfer.assert_not_called()
+        self.manager.callbacks.receive_started.assert_not_called()
+
+    def test_cancellation_inside_enumeration_hashing_and_streaming(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "large.bin"
+            source.write_bytes(b"x" * (2 * 1024 * 1024))
+            for when in ("enumeration", "hashing", "streaming"):
+                with self.subTest(when=when):
+                    real_names = Directory.names
+                    real_open = SourceFile.open
+
+                    def cancel_during_scan(directory):
+                        self.manager._send_cancel_event.set()
+                        return real_names(directory)
+
+                    def cancel_before_chunk_read(entry):
+                        event = self.manager._send_cancel_event
+                        event.set()
+                        return real_open(entry)
+
+                    def cancel_after_chunk(_sock, _chunk):
+                        self.manager._send_cancel_event.set()
+
+                    with patch.object(network.threading, "Thread", InlineThread), \
+                            patch.object(Directory, "names", cancel_during_scan if when == "enumeration" else real_names), \
+                            patch.object(SourceFile, "open",
+                                         cancel_before_chunk_read if when == "hashing" else real_open), \
+                            patch.object(network, "recv_frame", return_value=("json", {"accepted": True})), \
+                            patch.object(network, "send_chunk", side_effect=cancel_after_chunk) as chunks:
+                        self.manager.send_files(self.peer, [root if when == "enumeration" else source],
+                                                expected_public_key="key")
+                    result = self.manager.callbacks.result_finished.call_args.args[0]
+                    self.assertTrue(result.cancelled)
+                    self.assertEqual(result.phase.name, "STREAM" if when == "streaming" else "MANIFEST")
+                    self.assertEqual(chunks.call_count, int(when == "streaming"))
+
+    def test_junction_is_rejected_in_source_tree_and_destination_ancestors(self):
+        if os.name != "nt":
+            self.skipTest("Windows junctions require NTFS")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            outside = root / "outside"
+            outside.mkdir()
+            source = root / "source"
+            source.mkdir()
+            link = source / "junction"
+            command = subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(outside)],
+                                     capture_output=True, check=False)
+            if command.returncode:
+                self.skipTest("Could not create a junction on the test filesystem")
+            try:
+                self.assertTrue(link.is_junction())
+                with self.assertRaisesRegex(ValueError, "junction"):
+                    network.scan_sources([source], lambda: None)
+                with self.assertRaisesRegex(ValueError, "junction"):
+                    with network.guarded_directory(link / "downloads", create=True):
+                        self.fail("a junction must never be used as a destination ancestor")
+                self.assertEqual(list(outside.iterdir()), [])
+            finally:
+                link.rmdir()
+
+    def test_symlink_is_rejected_in_source_and_approved_destination(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            real = root / "real"
+            real.mkdir()
+            link = root / "link"
+            try:
+                link.symlink_to(real, target_is_directory=True)
+            except (NotImplementedError, OSError):
+                self.skipTest("Symbolic link creation requires OS permission")
+            with self.assertRaisesRegex(ValueError, "links"):
+                network.scan_sources([link], lambda: None)
+            with self.assertRaisesRegex(ValueError, "links"):
+                with network.guarded_directory(link, create=True):
+                    self.fail("a symlink cannot be used as an approved destination")
+
+    def test_destination_collision_after_partial_creation_cannot_overwrite(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with network.guarded_directory(root) as parent:
+                with self.assertRaises(OSError):
+                    with parent.partial_file("example.txt") as (output, publish):
+                        output.write(b"received")
+                        (root / "example.txt").write_bytes(b"preexisting")
+                        publish()
+            self.assertEqual((root / "example.txt").read_bytes(), b"preexisting")
+            self.assertEqual(sorted(path.name for path in root.iterdir()), ["example.txt"])
+
+    def test_junction_inserted_into_receive_tree_is_never_traversed(self):
+        if os.name != "nt":
+            self.skipTest("Windows junctions require NTFS")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            outside = root / "outside"
+            outside.mkdir()
+            (outside / "keep.txt").write_bytes(b"untouched")
+            self.manager.callbacks.accept_transfer.return_value = network.TransferApproval(str(root))
+            offer = {
+                "type": "offer", "version": 2, "signature": "signature", "time": int(time.time()),
+                "transfer_id": uuid.uuid4().hex,
+                "sender": {"device_id": "sender", "name": "Sender", "public_key": "public"},
+                "directories": ["Tree"],
+                "files": [{"name": "Tree/keep.txt", "size": 1, "sha256": "a" * 64}],
+            }
+            receive_stream = self.manager._receive_stream
+            junction = root / "Received files" / "Tree"
+
+            def replace_folder(*args):
+                junction.rmdir()
+                command = subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(junction), str(outside)],
+                                         capture_output=True, check=False)
+                if command.returncode:
+                    self.skipTest("Could not create a junction on the test filesystem")
+                return receive_stream(*args)
+
+            try:
+                with patch.object(self.manager, "_receive_stream", side_effect=replace_folder), \
+                        patch.object(network, "recv_frame", return_value=("json", {"type": "file_start", "index": 0})):
+                    with self.assertRaisesRegex(ValueError, "junction"):
+                        self.manager._receive_files(self.sock, offer)
+                self.assertEqual((outside / "keep.txt").read_bytes(), b"untouched")
+                self.assertEqual(list(outside.iterdir()), [outside / "keep.txt"])
+            finally:
+                if junction.is_junction():
+                    junction.rmdir()
+
+    def test_cancel_folder_receive_removes_partial_and_keeps_verified_file(self):
+        cancel_event = threading.Event()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.manager.callbacks.accept_transfer.return_value = network.TransferApproval(directory)
+            data = b"verified"
+            offer = {
+                "type": "offer", "version": 2, "signature": "signature", "time": int(time.time()),
+                "transfer_id": uuid.uuid4().hex,
+                "sender": {"device_id": "sender", "name": "Sender", "public_key": "public"},
+                "directories": ["Tree", "Tree/empty"],
+                "files": [
+                    {"name": f"Tree/{name}", "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+                    for name in ("verified.txt", "cancelled.txt")
+                ],
+            }
+            frames = iter([
+                ("json", {"type": "file_start", "index": 0}),
+                ("chunk", data),
+                ("json", {"type": "file_end", "index": 0}),
+                ("json", {"type": "file_start", "index": 1}),
+                ("chunk", data[:1]),
+            ])
+
+            def receive_frame(_sock):
+                frame = next(frames, None)
+                if frame is None:
+                    cancel_event.set()
+                    return "chunk", data[1:]
+                return frame
+
+            with patch.object(network, "recv_frame", side_effect=receive_frame):
+                with self.assertRaises(network.TransferCancelled):
+                    self.manager._receive_files(self.sock, offer, cancel_event)
+            received = root / "Received files" / "Tree"
+            self.assertEqual((received / "verified.txt").read_bytes(), data)
+            self.assertEqual([path.name for path in received.iterdir()], ["verified.txt"])
+            self.manager.store.record_transfer.assert_not_called()

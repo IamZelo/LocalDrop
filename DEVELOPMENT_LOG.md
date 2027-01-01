@@ -220,3 +220,59 @@ candidate and offline row creation. All 161 tests and compileall passed.
 ## Unified transfer status panel
 
 Kept the transfer panel visible in idle, active and retained-result states. Added in-memory sent and received totals keyed by direction and the existing transfer ID, propagated through internal completion records. Added the default Downloads action and an inline dismissible network, discovery, radio and keychain warning area. Existing automatic and approved receive paths and the completed transfer destination action remain unchanged. Automated validation: 164 tests and compileall passed; an offscreen Windows smoke test exercised idle display, duplicate accounting, result dismissal and notification dismissal. Two-computer transfer and Windows display scaling validation remain manual.
+
+## E02.7 — Transfer lifecycle and native folders
+
+- The transfer card keeps the selection, peer context and transport at the top,
+  followed by measured progress and statistics. Activity and retained results
+  share the bottom row with the contextual actions. Application notifications
+  sit below it. Network phases drive preparation, connection, approval,
+  streaming and verification. Transfer IDs scope progress and results to the
+  current transfer, and incoming Wi-Fi Direct invitations have their own
+  request IDs. Session totals still count successfully completed bytes once
+  per direction and transfer ID.
+- Select files, Select folder and mixed drag-and-drop share a background
+  scanner. Each selected folder is one removable row with its recursive file
+  count and byte total. Duplicate roots and selections already covered by a
+  parent are combined. Sending scans the selected sources again. Source files
+  are checked against their scanned identity, size and modification time, and
+  their streamed content must match the prepared checksum.
+- Ordinary file offers stay on protocol version 1. Folder offers use signed
+  version 2 with a `directories` array of explicit relative directory paths and
+  a `files` array whose `name` field carries the relative file path. Both use
+  slash separators in the manifest. Only files have stream indexes and data
+  frames. Empty directories are described by the signed manifest. LAN
+  advertisements include `folder_manifest_v2`. For folder offers on every
+  transport, the sender also requires a matching capability acknowledgement
+  over the pinned TLS connection before sending any manifest or data. A legacy
+  receiver gets the unchanged version 1 flow for files and a clear
+  compatibility error on the new sender if a folder is selected.
+- The receiver validates the complete manifest before creating destinations.
+  The limits are 100 files for version 1 and 4,096 combined entries, 32 path
+  components and 768 UTF-16 units per relative path for version 2. A path
+  component may use at most 240 UTF-16 units. The existing 1 MiB control-frame
+  limit and signed 63-bit byte limit apply. Unsafe Windows names, traversal,
+  case conflicts and missing directory parents are rejected. A folder transfer
+  creates a new `Received files` container under the approved location, with a
+  numeric suffix if needed. Paths inside it retain their original root names.
+  Flat transfers still receive individual collision suffixes.
+- Windows walks and enumerates the tree through open directory handles,
+  rejects reparse points and publishes each checked partial file with a
+  same-directory rename that refuses to replace an existing name. Cancellation
+  removes the current partial file and empty directories created for the
+  interrupted folder transfer. Files already verified remain in place.
+  [Microsoft documentation for handle-relative opens](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntcreatefile)
+  [Microsoft documentation for same-directory rename](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information)
+
+On Windows with Python 3.14, `python -m unittest discover -s tests -v` passed
+all 182 tests and `python -m compileall -q secure_share tests` passed. The test
+run used a workspace-local temporary directory for sandbox access. Coverage
+includes sender and receiver processing over socket-pair frames, actual
+Windows symlinks and junctions, cancellation and partial cleanup, stale UI
+callbacks, legacy offers, and an offscreen Qt picker and panel check.
+
+Manual validation remains for two Windows 11 computers over Wi-Fi Direct,
+Ethernet and LAN, including an older client paired with the updated client.
+Check Explorer mixed drag-and-drop, the native picker, receiver approval and
+cancellation, the opened destination folder and Windows display scaling.
+Python 3.12 and redirected or non-NTFS Downloads locations also need a pass.

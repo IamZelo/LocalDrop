@@ -13,6 +13,7 @@ class Transport(str, enum.Enum):
 
 
 class TransferPhase(str, enum.Enum):
+    MANIFEST = "manifest"
     CONNECT = "connect"
     TLS_HANDSHAKE = "tls_handshake"
     OFFER = "offer"
@@ -20,6 +21,14 @@ class TransferPhase(str, enum.Enum):
     STREAM = "file_stream"
     VERIFY = "receiver_verification"
     COMPLETE = "complete"
+
+
+@dataclass(frozen=True)
+class TransferActivity:
+    transfer_id: str
+    direction: str
+    phase: TransferPhase
+    method: str | None = None
 
 
 @dataclass(frozen=True)
@@ -61,6 +70,8 @@ class TransferResult:
     stream_seconds: float | None = None
     method: str | None = None
     transfer_id: str = ""
+    declined: bool = False
+    file_count: int | None = None
 
     @property
     def may_fallback(self) -> bool:

@@ -4,6 +4,7 @@ import hashlib
 import ipaddress
 import logging
 import os
+import shutil
 import socket
 import ssl
 import struct
@@ -13,6 +14,7 @@ import threading
 import time
 import uuid
 from collections import deque
+from contextlib import ExitStack
 from pathlib import Path
 from dataclasses import dataclass, replace
 from typing import Callable
@@ -21,10 +23,12 @@ from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 
 from .discovery import DiscoveredPeer
-from .connectivity import TransferPhase, TransferResult, Transport
+from .connectivity import TransferActivity, TransferPhase, TransferResult, Transport
 from .identity import Identity, export_private_key_pem, unb64, verify
-from .protocol import CHUNK_SIZE, canonical, recv_frame, send_chunk, send_control, unique_destination, validate_manifest
+from .protocol import (CHUNK_SIZE, FOLDER_CAPABILITY, MAX_CONTROL, canonical, recv_frame,
+                       send_chunk, send_control, unique_filename, validate_manifest, validate_path, validate_tree)
 from .storage import LocalStore
+from .transfer_paths import Directory, guarded_directory, scan_sources
 from .transport_method import TransportMethod, classify_transport
 
 
@@ -155,7 +159,8 @@ class InteractionCallbacks:
                  route_started: Callable[[TransportMethod], None] | None = None,
                  trust_changed: Callable[[], None] | None = None,
                  receive_started: Callable[[dict], None] | None = None,
-                 unauthorized_route: Callable[[str], None] | None = None):
+                 unauthorized_route: Callable[[str], None] | None = None,
+                 activity: Callable[[TransferActivity], None] | None = None):
         self.accept_transfer = accept_transfer
         self.status = status
         self.progress = progress
@@ -166,6 +171,7 @@ class InteractionCallbacks:
         self.trust_changed = trust_changed
         self.receive_started = receive_started
         self.unauthorized_route = unauthorized_route
+        self.activity = activity
 
 
 def _local_address(address: str) -> bool:
@@ -336,8 +342,6 @@ class NetworkManager:
             if local_address and actual_local != local_address:
                 raise NetworkError(f"Selected local address {local_address}, but socket used {actual_local}")
             phase = "tls_handshake"
-            if not readiness:
-                self.callbacks.status("Connected. Establishing the encrypted file connection...")
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
             context.minimum_version = ssl.TLSVersion.TLSv1_3
             context.check_hostname = False
@@ -549,6 +553,7 @@ class NetworkManager:
             return
         sock = None
         receiving = False
+        method = TransportMethod.LAN
         cancel_event = threading.Event()
         completion = None
         try:
@@ -570,6 +575,11 @@ class NetworkManager:
                 send_control(sock, {"type": "readiness_ack", "nonce": nonce})
                 logger.debug("Readiness probe answered remote=%s local=%s", address[0], endpoint[0])
                 return
+            if first == {"type": "capability_query", "capability": FOLDER_CAPABILITY}:
+                send_control(sock, {"type": "capability_ack", "capability": FOLDER_CAPABILITY})
+                kind, first = recv_frame(sock)
+                if kind != "json" or not isinstance(first, dict):
+                    raise NetworkError("Expected a transfer offer")
             if first.get("type") != "offer":
                 raise NetworkError("Unknown request")
             receiving = self._receive_lock.acquire(blocking=False)
@@ -580,6 +590,8 @@ class NetworkManager:
             with self._transfer_state_lock:
                 self._receive_cancel_event = cancel_event
                 self._receive_socket = sock
+            self._receive_offer_started = False
+            self._receive_accepted = False
             route_transport = (authorization.transport if authorization.local_address in (None, endpoint[0])
                                else Transport.LAN)
             method = classify_transport(route_transport, endpoint[0], remote_address=address[0])
@@ -587,11 +599,9 @@ class NetworkManager:
             if self.callbacks.route_started:
                 self.callbacks.route_started(method)
             sock.settimeout(APPROVAL_TIMEOUT)
-            self._receive_offer_started = False
             completion = self._receive_files(sock, first, cancel_event, method)
         except TransferCancelled:
             logger.info("Incoming transfer canceled remote=%s", address)
-            self.callbacks.status("Transfer canceled.")
             if receiving and getattr(self, "_receive_offer_started", False):
                 completion = self._receive_outcome(first, "cancelled", "Transfer canceled", method)
         except Exception as exc:
@@ -600,20 +610,30 @@ class NetworkManager:
                              exc_info=True)
             elif cancel_event.is_set():
                 logger.info("Incoming transfer canceled remote=%s", address)
-                self.callbacks.status("Transfer canceled.")
                 if getattr(self, "_receive_offer_started", False):
                     completion = self._receive_outcome(first, "cancelled", "Transfer canceled", method)
             else:
                 logger.warning("Incoming transfer failed remote=%s: %s", address, exc)
                 logger.debug("Incoming transfer failure details", exc_info=True)
-                self.callbacks.status(f"Incoming connection failed: {exc}")
                 if getattr(self, "_receive_offer_started", False):
                     completion = self._receive_outcome(first, "failed", str(exc), method)
+                    try:
+                        if self._receive_accepted:
+                            send_control(sock, {"type": "result", "status": "failed", "reason": str(exc)})
+                        else:
+                            send_control(sock, {"type": "decision", "accepted": False, "reason": str(exc)})
+                    except (OSError, ValueError):
+                        pass
+                else:
+                    self.callbacks.status(f"Incoming connection failed: {exc}")
         finally:
             if receiving:
                 self._clear_transfer_state("receive", cancel_event)
-                self._receive_lock.release()
-                self.callbacks.receive_finished(completion)
+                try:
+                    if completion is not None:
+                        self.callbacks.receive_finished(completion)
+                finally:
+                    self._receive_lock.release()
             try:
                 (sock or raw).close()
             except OSError:
@@ -631,31 +651,46 @@ class NetworkManager:
         return ReceiveCompletion(str(sender.get("name") or "Nearby device"), len(files),
                                  sum(int(item.get("size", 0)) for item in files), "",
                                  status=status, reason=reason,
-                                 files=tuple(str(item.get("name", "")) for item in files),
+                                 files=self._offer_roots(offer),
                                  received_bytes=getattr(self, "_receive_actual_bytes", 0),
                                  elapsed_seconds=now - offer_started if offer_started is not None else None,
                                  stream_seconds=now - stream_started if stream_started is not None else None,
                                  method=method.value, transfer_id=str(offer.get("transfer_id", "")))
 
 
+    @staticmethod
+    def _offer_roots(offer: dict) -> tuple[str, ...]:
+        return tuple(name for name in (*offer.get("directories", ()),
+                                       *(item["name"] for item in offer["files"])) if "/" not in name)
+
+    def _activity(self, transfer_id: str, direction: str, phase: TransferPhase,
+                  method: TransportMethod | None = None) -> None:
+        callback = getattr(self.callbacks, "activity", None)
+        if callback:
+            callback(TransferActivity(transfer_id, direction, phase, method.value if method else None))
+
     def send_files(self, peer: DiscoveredPeer, paths: list[Path], *,
-                   expected_public_key: str | None = None, local_address: str | None = None) -> None:
+                   expected_public_key: str | None = None, local_address: str | None = None,
+                   transfer_id: str | None = None) -> None:
         if not self._send_lock.acquire(blocking=False):
             logger.warning("Ignoring duplicate send request for %s", peer.device_id)
             return
         cancel_event = threading.Event()
+        transfer_id = transfer_id or uuid.uuid4().hex
         with self._transfer_state_lock:
             self._send_cancel_event = cancel_event
             self._send_socket = None
             self._send_method = None
             self._send_accepted = False
         def work():
-            transfer_id = uuid.uuid4().hex
             route_started = time.monotonic()
             succeeded = False
             offer_sent = False
             sent = 0
             files: list[dict] = []
+            roots: tuple[str, ...] = ()
+            file_count = None
+            declined = False
             stream_started_at: float | None = None
             stream_finished_at: float | None = None
             failure: Exception | None = None
@@ -667,23 +702,40 @@ class NetworkManager:
                     raise NetworkError("Missing receiver public key; rediscover the device")
                 if trusted and (trusted["blocked"] or (expected_public_key and trusted["public_key"] != expected_public_key)):
                     raise NetworkError("Device blocked or identity changed")
-                self.callbacks.status("Preparing file manifest and checksums...")
-                for path in paths:
+                self._activity(transfer_id, "send", TransferPhase.MANIFEST)
+
+                def check_manifest_cancelled() -> None:
                     self._check_cancelled(cancel_event, "manifest")
+
+                selections, sources, directories = scan_sources(paths, check_manifest_cancelled)
+                roots = tuple(item.path.name for item in selections)
+                file_count = len(sources)
+                if directories:
+                    # Reject structure and size limits before checksumming the data.
+                    validate_tree([{"name": source.name, "size": source.size, "sha256": "0" * 64}
+                                   for source in sources], directories)
+                elif len(sources) > 100:
+                    raise ValueError("An ordinary transfer may contain at most 100 files")
+                for source in sources:
+                    check_manifest_cancelled()
                     digest = hashlib.sha256()
-                    with path.open("rb") as stream:
+                    with source.open() as stream:
                         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                            self._check_cancelled(cancel_event, "manifest")
+                            check_manifest_cancelled()
                             digest.update(chunk)
-                    files.append({"name": path.name, "size": path.stat().st_size,
+                    files.append({"name": source.name, "size": source.size,
                                   "sha256": digest.hexdigest()})
                 offer = {
-                    "type": "offer", "version": 1, "transfer_id": transfer_id,
+                    "type": "offer", "version": 2 if directories else 1, "transfer_id": transfer_id,
                     "sender": _identity_payload(self.identity), "files": files, "time": int(time.time()),
                 }
+                if directories:
+                    offer["directories"] = directories
                 offer["signature"] = self.identity.sign(canonical(offer))
+                if len(canonical(offer)) > MAX_CONTROL:
+                    raise ValueError("The signed file manifest exceeds the size limit")
                 phase = "connect"
-                self.callbacks.status(f"Connecting to file server {peer.host}:{peer.port}...")
+                self._activity(transfer_id, "send", TransferPhase.CONNECT)
                 connect_error = None
                 # LAN discovery can supply several addresses. Give each address
                 # one TCP attempt so a dead APIPA endpoint cannot consume the
@@ -692,9 +744,6 @@ class NetworkManager:
                 for attempt in range(1, attempts + 1):
                     self._check_cancelled(cancel_event, "connect")
                     try:
-                        self.callbacks.status(
-                            f"Connecting to file server ({attempt}/{attempts})..."
-                        )
                         sock = self._connect(
                             peer,
                             trusted["public_key"] if trusted else expected_public_key,
@@ -717,16 +766,31 @@ class NetworkManager:
                             raise TransferCancelled("connect")
                 if sock is None and connect_error:
                     raise connect_error
+                if directories:
+                    query = {"type": "capability_query", "capability": FOLDER_CAPABILITY}
+                    try:
+                        send_control(sock, query)
+                        kind, answer = recv_frame(sock)
+                    except (OSError, ValueError) as exc:
+                        raise NetworkError("The receiver did not confirm folder support. Update the receiver app.") from exc
+                    if kind != "json" or answer != {**query, "type": "capability_ack"}:
+                        raise NetworkError("The receiver does not support folder transfers. Update the receiver app.")
                 phase = "receiver_approval"
                 sock.settimeout(APPROVAL_TIMEOUT)
-                self.callbacks.status("File offer sent. Waiting for the receiver to accept (up to 5 minutes)...")
                 logger.info("Transfer %s waiting for approval remote=%s:%d", transfer_id, peer.host, peer.port)
                 send_control(sock, offer)
                 offer_sent = True
-                _, decision = recv_frame(sock)
+                self._activity(transfer_id, "send", TransferPhase.APPROVAL, self._send_method)
+                kind, decision = recv_frame(sock)
                 self._check_cancelled(cancel_event, "receiver_approval")
-                if not decision.get("accepted"):
-                    raise NetworkError(decision.get("reason", "Transfer declined"))
+                if (kind != "json" or not isinstance(decision, dict)
+                        or decision.get("type", "decision") != "decision"
+                        or not isinstance(decision.get("accepted"), bool)):
+                    raise NetworkError("Invalid transfer decision")
+                if not decision["accepted"]:
+                    reason = str(decision.get("reason") or "Transfer declined")
+                    declined = decision.get("status") == "declined" or reason == "Transfer declined"
+                    raise NetworkError(reason)
                 with self._transfer_state_lock:
                     self._send_accepted = True
                 if not trusted and expected_public_key:
@@ -735,67 +799,74 @@ class NetworkManager:
                         self.callbacks.trust_changed()
                 phase = "file_stream"
                 sock.settimeout(STREAM_TIMEOUT)
-                self.callbacks.status("Accepted. Sending files...")
+                self._activity(transfer_id, "send", TransferPhase.STREAM, self._send_method)
                 stream_started_at = time.monotonic()
                 total = sum(item["size"] for item in files)
                 tracker = _ProgressTracker(
                     self.callbacks.progress, transfer_id, "send", total, len(files)
                 )
-                for index, path in enumerate(paths):
+                for index, source in enumerate(sources):
                     self._check_cancelled(cancel_event, "file_stream")
-                    tracker.update(sent, path.name, index + 1, index, force=True)
+                    tracker.update(sent, source.name, index + 1, index, force=True)
                     send_control(sock, {"type": "file_start", "index": index})
-                    with path.open("rb") as stream:
+                    digest = hashlib.sha256()
+                    with source.open() as stream:
+                        remaining = source.size
                         for chunk in iter(lambda: stream.read(CHUNK_SIZE), b""):
                             self._check_cancelled(cancel_event, "file_stream")
+                            remaining -= len(chunk)
+                            if remaining < 0:
+                                raise ValueError(f"Source file changed: {source.path}")
+                            digest.update(chunk)
                             send_chunk(sock, chunk)
                             sent += len(chunk)
-                            tracker.update(sent, path.name, index + 1, index)
+                            tracker.update(sent, source.name, index + 1, index)
+                        if remaining or digest.hexdigest() != files[index]["sha256"]:
+                            raise ValueError(f"Source file changed: {source.path}")
                     send_control(sock, {"type": "file_end", "index": index})
-                    tracker.update(sent, path.name, index + 1, index + 1, force=True)
+                    tracker.update(sent, source.name, index + 1, index + 1, force=True)
                 send_control(sock, {"type": "transfer_end"})
                 stream_finished_at = time.monotonic()
                 phase = "receiver_verification"
-                self.callbacks.status("Files sent. Waiting for receiver verification...")
-                _, result = recv_frame(sock)
+                self._activity(transfer_id, "send", TransferPhase.VERIFY, self._send_method)
+                kind, result = recv_frame(sock)
                 self._check_cancelled(cancel_event, "receiver_verification")
+                if kind != "json" or not isinstance(result, dict) or result.get("type", "result") != "result":
+                    raise NetworkError("Invalid transfer result")
                 if result.get("status") != "complete":
                     raise NetworkError(result.get("reason", "Receiver could not verify the files"))
-                self.store.record_transfer(transfer_id, peer.device_id, "sent",
-                                           {"files": files, "transport": getattr(getattr(self, "_send_method", None), "value", None)},
-                                           "complete")
-                recipient_name = trusted["name"] if trusted else peer.display_name
-                self.callbacks.status(f"Sent {len(files)} file(s) to {recipient_name}")
                 succeeded = True
+                self._record_completed_transfer(transfer_id, peer.device_id, "sent", offer, self._send_method)
             except Exception as exc:
                 failure = exc
                 if isinstance(exc, TransferCancelled) or cancel_event.is_set():
                     failure = exc if isinstance(exc, TransferCancelled) else TransferCancelled(phase)
                     logger.info("Transfer %s canceled phase=%s", transfer_id, phase)
-                    self.callbacks.status("Transfer canceled.")
                 else:
                     (logger.debug if isinstance(exc, NetworkError) and exc.retryable
                      and not offer_sent else logger.warning)(
                         "Transfer %s failed phase=%s remote=%s:%d: %s",
                         transfer_id, phase, peer.host, peer.port, exc)
                     logger.debug("Transfer failure details", exc_info=True)
-                    if not (isinstance(exc, NetworkError) and exc.retryable and not offer_sent):
-                        self.callbacks.status(f"Transfer failed during {phase}: {exc}")
             finally:
                 try:
                     if sock:
                         sock.close()
                 except Exception:
                     pass
-                self._send_lock.release()
+                method = getattr(self._send_method, "value", None)
                 self._clear_transfer_state("send", cancel_event)
                 with self._transfer_state_lock:
                     self._send_accepted = False
+                self._send_lock.release()
                 transport = getattr(peer, "transport", None) or Transport.LAN
                 if not isinstance(failure, TransferCancelled):
-                    self.store.record_route(peer.device_id, transport.value,
-                                            f"{peer.host}:{peer.port}",
-                                            time.monotonic() - route_started, succeeded)
+                    try:
+                        self.store.record_route(peer.device_id, transport.value,
+                                                f"{peer.host}:{peer.port}",
+                                                time.monotonic() - route_started, succeeded)
+                    except Exception:
+                        logger.exception("Could not save route outcome for transfer %s", transfer_id)
                 if self.callbacks.result_finished:
                     phase_value = next((value for value in TransferPhase if value.value == phase), TransferPhase.CONNECT)
                     retryable = isinstance(failure, NetworkError) and getattr(failure, "retryable", False)
@@ -804,14 +875,16 @@ class NetworkManager:
                         retryable, offer_sent, "" if succeeded else str(failure),
                         transport=transport,
                         cancelled=isinstance(failure, TransferCancelled),
-                        files=tuple(item["name"] for item in files),
+                        files=roots,
                         total_bytes=sum(item["size"] for item in files),
                         transferred_bytes=sent,
                         elapsed_seconds=time.monotonic() - route_started,
                         stream_seconds=((stream_finished_at or time.monotonic()) - stream_started_at
                                         if stream_started_at is not None else None),
-                        method=getattr(getattr(self, "_send_method", None), "value", None),
+                        method=method,
                         transfer_id=transfer_id,
+                        declined=declined,
+                        file_count=file_count,
                     ))
                 self.callbacks.transfer_finished(succeeded)
         self._start_worker(work, "share-sender")
@@ -845,13 +918,27 @@ class NetworkManager:
             uuid.UUID(hex=offer.get("transfer_id", ""))
         except (ValueError, TypeError):
             raise NetworkError("Invalid transfer identifier")
-        offer["files"] = validate_manifest(offer.get("files"))
+        version = offer.get("version", 1)
+        if type(version) is not int or version not in (1, 2) or (version == 1 and "directories" in offer):
+            send_control(sock, {"type": "decision", "accepted": False,
+                                "reason": "Unsupported transfer manifest version"})
+            return None
+        try:
+            if version == 2:
+                offer["files"], offer["directories"] = validate_tree(offer.get("files"), offer.get("directories"))
+            else:
+                offer["files"] = validate_manifest(offer.get("files"))
+        except ValueError as exc:
+            send_control(sock, {"type": "decision", "accepted": False, "reason": f"Invalid manifest: {exc}"})
+            return None
         self._receive_offer_started_at = time.monotonic()
         self._receive_stream_started_at = None
         self._receive_actual_bytes = 0
+        transfer_id = offer["transfer_id"]
         if self.callbacks.receive_started:
             self.callbacks.receive_started({"sender_name": sender_name,
-                                            "files": tuple(item["name"] for item in offer["files"]),
+                                            "transfer_id": transfer_id, "method": method.value,
+                                            "files": self._offer_roots(offer),
                                             "total_bytes": sum(item["size"] for item in offer["files"]),
                                             "file_count": len(offer["files"])})
         self._receive_offer_started = True
@@ -862,16 +949,18 @@ class NetworkManager:
             "blocked": False,
         }
         logger.info("Incoming offer transfer=%s sender=%s files=%d", offer["transfer_id"], sender_name, len(offer["files"]))
+        self._activity(transfer_id, "receive", TransferPhase.APPROVAL, method)
         folder = (TransferApproval(str(_automatic_destination(sender_name)))
                   if trusted and trusted.get("auto_accept")
-                  else self.callbacks.accept_transfer(offered_by, offer["files"]))
-        if not folder:
-            send_control(sock, {"type": "decision", "accepted": False, "reason": "Transfer declined"})
-            return self._receive_outcome(offer, "declined", "Transfer declined", method)
+                  else self.callbacks.accept_transfer({**offered_by, "transfer_id": transfer_id}, offer["files"]))
         self._check_cancelled(cancel_event, "receiver_approval")
+        if not folder:
+            send_control(sock, {"type": "decision", "accepted": False, "reason": "Transfer declined",
+                                "status": "declined"} if version == 2 else
+                         {"type": "decision", "accepted": False, "reason": "Transfer declined"})
+            return self._receive_outcome(offer, "declined", "Transfer declined", method)
         approval = folder if isinstance(folder, TransferApproval) else TransferApproval(str(folder))
-        destination_dir = Path(approval.destination)
-        destination_dir.mkdir(parents=True, exist_ok=True)
+        destination_dir = Path(approval.destination).absolute()
         if not trusted:
             self.store.trust_peer(device_id, sender_name, sender_public_key,
                                   auto_accept=approval.always_accept)
@@ -883,39 +972,101 @@ class NetworkManager:
             if self.callbacks.trust_changed:
                 self.callbacks.trust_changed()
         required = sum(int(item["size"]) for item in offer["files"])
-        if required > __import__("shutil").disk_usage(destination_dir).free:
-            send_control(sock, {"type": "decision", "accepted": False, "reason": "Insufficient disk space"})
-            return self._receive_outcome(offer, "failed", "Insufficient disk space", method)
-        sock.settimeout(STREAM_TIMEOUT)
-        self.callbacks.status("Receiving files into Downloads...")
-        send_control(sock, {"type": "decision", "accepted": True})
-        stream_started_at = time.monotonic()
-        self._receive_stream_started_at = stream_started_at
-        total = required
+        created_dirs: list[tuple[str, ...]] = []
+        with guarded_directory(destination_dir, create=True) as approved:
+            if required > shutil.disk_usage(destination_dir).free:
+                send_control(sock, {"type": "decision", "accepted": False, "reason": "Insufficient disk space"})
+                return self._receive_outcome(offer, "failed", "Insufficient disk space", method)
+            try:
+                with ExitStack() as containers:
+                    root = approved
+                    prefix: tuple[str, ...] = ()
+                    if version == 2:
+                        root = self._create_receive_container(approved, containers)
+                        prefix = (root.path.name,)
+                        created_dirs.append(prefix)
+                        for name in offer["directories"]:
+                            self._check_cancelled(cancel_event, "receiver_approval")
+                            parts = tuple(name.split("/"))
+                            with root.descendant(parts[:-1]) as parent, parent.child(parts[-1], exclusive=True):
+                                created_dirs.append(prefix + parts)
+                    sock.settimeout(STREAM_TIMEOUT)
+                    self._check_cancelled(cancel_event, "receiver_approval")
+                    send_control(sock, {"type": "decision", "accepted": True})
+                    self._receive_accepted = True
+                    received = self._receive_stream(sock, offer, cancel_event, method, root, required)
+                    destination_dir = root.path
+            except Exception:
+                # Keep verified files as for v1. Remove only directories we created
+                # that are still empty, with the same parent checks used for writes.
+                for parts in reversed(created_dirs):
+                    try:
+                        with approved.descendant(parts[:-1]) as parent:
+                            parent.remove_empty_directory(parts[-1])
+                    except (OSError, ValueError):
+                        pass
+                raise
+        stream_finished_at = time.monotonic()
+        send_control(sock, {"type": "result", "status": "complete"})
+        self._record_completed_transfer(transfer_id, sender["device_id"], "received", offer, method)
+        return ReceiveCompletion(sender_name, len(offer["files"]), required, str(destination_dir),
+                                 files=self._offer_roots(offer), received_bytes=received,
+                                 elapsed_seconds=stream_finished_at - self._receive_offer_started_at,
+                                 stream_seconds=stream_finished_at - self._receive_stream_started_at,
+                                 method=method.value, transfer_id=transfer_id)
+
+    def _record_completed_transfer(self, transfer_id: str, device_id: str, direction: str,
+                                   offer: dict, method: TransportMethod | None) -> None:
+        try:
+            self.store.record_transfer(transfer_id, device_id, direction,
+                                       {"files": offer["files"], "directories": offer.get("directories", []),
+                                        "transport": method.value if method else None}, "complete")
+        except Exception:
+            logger.exception("Could not save the completed transfer %s", transfer_id)
+
+    @staticmethod
+    def _create_receive_container(parent: Directory, containers: ExitStack) -> Directory:
+        occupied = {name.upper().casefold() for name in parent.names()}
+        for index in range(len(occupied) + 100):
+            name = "Received files" if index == 0 else f"Received files ({index})"
+            if name.upper().casefold() not in occupied:
+                try:
+                    return containers.enter_context(parent.child(name, exclusive=True))
+                except FileExistsError:
+                    continue
+        raise OSError("Could not create a new folder for this transfer")
+
+    def _receive_stream(self, sock, offer: dict, cancel_event: threading.Event,
+                        method: TransportMethod, destination_dir: Directory, total: int) -> int:
+        transfer_id = offer["transfer_id"]
+        self._receive_stream_started_at = time.monotonic()
+        self._activity(transfer_id, "receive", TransferPhase.STREAM, method)
         received = 0
-        completed = []
         tracker = _ProgressTracker(
-            self.callbacks.progress, offer["transfer_id"], "receive", total,
+            self.callbacks.progress, transfer_id, "receive", total,
             len(offer["files"]),
         )
         for expected_index, manifest in enumerate(offer["files"]):
+            if expected_index:
+                self._activity(transfer_id, "receive", TransferPhase.STREAM, method)
             self._check_cancelled(cancel_event, "file_stream")
             kind, start = recv_frame(sock)
             if kind != "json" or start != {"index": expected_index, "type": "file_start"}:
                 raise NetworkError("Invalid file sequence")
-            destination = unique_destination(destination_dir, manifest["name"])
-            partial = destination.with_suffix(destination.suffix + ".part")
+            name = manifest["name"]
+            parts = tuple(name.split("/"))
             digest = hashlib.sha256()
             count = 0
             tracker.update(received, manifest["name"], expected_index + 1,
-                           len(completed), force=True)
-            try:
-                with partial.open("xb") as output:
+                           expected_index, force=True)
+            with destination_dir.descendant(parts[:-1]) as parent:
+                leaf = parts[-1] if "directories" in offer else unique_filename(name, parent.names())
+                with parent.partial_file(leaf) as (output, publish):
                     while count < manifest["size"]:
                         self._check_cancelled(cancel_event, "file_stream")
                         kind, chunk = recv_frame(sock)
                         self._check_cancelled(cancel_event, "file_stream")
-                        if kind != "chunk" or count + len(chunk) > manifest["size"]:
+                        if kind != "chunk" or not chunk or count + len(chunk) > manifest["size"]:
                             raise NetworkError("Invalid file chunk")
                         output.write(chunk)
                         digest.update(chunk)
@@ -923,35 +1074,24 @@ class NetworkManager:
                         received += len(chunk)
                         self._receive_actual_bytes = received
                         tracker.update(received, manifest["name"], expected_index + 1,
-                                       len(completed))
-                self._check_cancelled(cancel_event, "file_stream")
-                kind, end = recv_frame(sock)
-                if kind != "json" or end != {"index": expected_index, "type": "file_end"}:
-                    raise NetworkError("Missing file terminator")
-                if digest.hexdigest() != manifest["sha256"]:
-                    raise NetworkError("File integrity verification failed")
-                partial.replace(destination)
-                completed.append(str(destination))
+                                       expected_index)
+                    self._check_cancelled(cancel_event, "file_stream")
+                    kind, end = recv_frame(sock)
+                    if kind != "json" or end != {"index": expected_index, "type": "file_end"}:
+                        raise NetworkError("Missing file terminator")
+                    self._activity(transfer_id, "receive", TransferPhase.VERIFY, method)
+                    if digest.hexdigest() != manifest["sha256"]:
+                        raise NetworkError("File integrity verification failed")
+                    self._check_cancelled(cancel_event, "receiver_verification")
+                    publish()
                 tracker.update(received, manifest["name"], expected_index + 1,
-                               len(completed), force=True)
-            except Exception:
-                partial.unlink(missing_ok=True)
-                raise
+                               expected_index + 1, force=True)
         self._check_cancelled(cancel_event, "file_stream")
-        _, end = recv_frame(sock)
-        if end.get("type") != "transfer_end":
+        kind, end = recv_frame(sock)
+        self._check_cancelled(cancel_event, "file_stream")
+        if kind != "json" or end != {"type": "transfer_end"}:
             raise NetworkError("Missing transfer terminator")
-        stream_finished_at = time.monotonic()
-        send_control(sock, {"type": "result", "status": "complete"})
-        self.store.record_transfer(offer["transfer_id"], sender["device_id"], "received",
-                                   {"files": offer["files"], "transport": method.value}, "complete")
-        self.callbacks.status(f"Received {len(completed)} file(s) from {sender_name}")
-        return ReceiveCompletion(sender_name, len(completed), total, str(destination_dir),
-                                 files=tuple(item["name"] for item in offer["files"]),
-                                 received_bytes=received,
-                                 elapsed_seconds=time.monotonic() - self._receive_offer_started_at,
-                                 stream_seconds=stream_finished_at - stream_started_at,
-                                 method=method.value, transfer_id=offer["transfer_id"])
+        return received
 
     def close(self) -> None:
         if not self.running:
@@ -991,4 +1131,8 @@ class NetworkManager:
 def _automatic_destination(device_name: str) -> Path:
     safe = "".join(character if character.isalnum() or character in " .-_" else "_"
                    for character in device_name).strip(" .")[:80] or "Unknown device"
+    try:
+        validate_path(safe, nested=False)
+    except ValueError:
+        safe = "Unknown device"
     return Path.home() / "Downloads" / "Local Secure Share" / safe

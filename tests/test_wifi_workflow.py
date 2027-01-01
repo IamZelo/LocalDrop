@@ -196,7 +196,7 @@ class WorkflowTests(unittest.TestCase):
                                           "changed_interfaces": {3}})
         self.assertTrue(self.window._network_retry_pending)
         self.window.network.interrupt_unaccepted_send.assert_called_once()
-        self.window.finish_transfer_result(SimpleNamespace(succeeded=False, cancelled=True))
+        self.window.finish_transfer_result(SimpleNamespace(transfer_id="send", succeeded=False, cancelled=True))
         self.assertTrue(self.window._waiting_lan)
         self.window._show_final_transfer.assert_not_called()
         self.assertEqual(self.window.selected_endpoint["lan_attempted"], set())
@@ -224,6 +224,15 @@ class WorkflowTests(unittest.TestCase):
         w._receive_started_at = None
         w._receive_info = {}
         w._last_progress = None
+        w._panel_mode = "active"
+        w._cancel_requested = False
+        w._network_retry_pending = False
+        w._selections = []
+        w._selection_pending = False
+        w._send_transfer_id = "send"
+        w._receive_transfer_id = None
+        w._retired_receives = set()
+        w._incoming_request_id = None
         w._session_bytes = {"send": 0, "receive": 0}
         w._counted_transfers = set()
         w._final_folder = None
@@ -356,7 +365,8 @@ class WorkflowTests(unittest.TestCase):
                                                   "route": cable, "verified": True})
 
         self.window.network.send_files.assert_called_once_with(
-            cable, ["file"], expected_public_key="key", local_address="169.254.10.2"
+            cable, ["file"], expected_public_key="key", local_address="169.254.10.2",
+            transfer_id=self.window._send_transfer_id
         )
 
     def test_transfer_waits_for_address_then_resumes_from_fresh_route(self):
@@ -384,7 +394,8 @@ class WorkflowTests(unittest.TestCase):
                                                   "attempt_id": self.window.attempt_id,
                                                   "route": fresh, "verified": True})
         self.window.network.send_files.assert_called_once_with(
-            fresh, ["file"], expected_public_key="key", local_address="169.254.37.44")
+            fresh, ["file"], expected_public_key="key", local_address="169.254.37.44",
+            transfer_id=self.window._send_transfer_id)
         self.assertFalse(self.window._waiting_lan)
 
     def test_available_wifi_direct_can_start_while_lan_initializes(self):
@@ -480,9 +491,11 @@ class WorkflowTests(unittest.TestCase):
                                          "lan_routes": [first, second], "lan_route_index": 0}
         self.window.finish_transfer = Mock()
         self.window._start_transfer_preflight = Mock()
-        failure = SimpleNamespace(succeeded=False, may_fallback=True, cancelled=False)
+        failure = SimpleNamespace(transfer_id="send", succeeded=False, may_fallback=True, cancelled=False)
         self.window.finish_transfer_result(failure)
         self.window._start_transfer_preflight.assert_called_once_with(second)
+        self.window._send_transfer_id = "retry"
+        failure.transfer_id = "retry"
         self.window.finish_transfer_result(failure)
         self.window.network.send_files.assert_not_called()
         self.window.finish_transfer.assert_called_once_with(False)
@@ -497,7 +510,7 @@ class WorkflowTests(unittest.TestCase):
         self.window.selected_endpoint = {"route": "lan", "device_id": "peer", "name": "Peer",
                                          "lan_routes": [old], "lan_route_index": 0,
                                          "lan_attempted": {(old.host, old.port)}}
-        failure = SimpleNamespace(succeeded=False, may_fallback=True, cancelled=False)
+        failure = SimpleNamespace(transfer_id="send", succeeded=False, may_fallback=True, cancelled=False)
         self.window.finish_transfer_result(failure)
         self.window._start_transfer_preflight.assert_called_once_with(fresh)
         self.assertEqual(self.window._current_lan_routes.call_count, 1)
@@ -506,7 +519,7 @@ class WorkflowTests(unittest.TestCase):
         self.window.selected_endpoint = {"route": "lan", "lan_routes": [Mock(), Mock()],
                                          "lan_route_index": 0}
         self.window.finish_transfer = Mock()
-        failure = SimpleNamespace(succeeded=False, may_fallback=False, cancelled=False)
+        failure = SimpleNamespace(transfer_id="send", succeeded=False, may_fallback=False, cancelled=False)
         self.window.finish_transfer_result(failure)
         self.window.network.send_files.assert_not_called()
         self.window.finish_transfer.assert_called_once_with(False)
@@ -537,17 +550,51 @@ class WorkflowTests(unittest.TestCase):
         for name in ("receive_file_label", "receive_summary_label", "receive_rate_label",
                      "receive_details"):
             setattr(self.window, name, Mock())
-        progress = SimpleNamespace(percent=62, direction="send", current_file="large-test.bin",
+        progress = SimpleNamespace(percent=62, direction="send", transfer_id="send", current_file="large-test.bin",
                                    file_index=1, total_files=1, files_completed=0,
                                    bytes_transferred=620, total_bytes=1000,
                                    bytes_per_second=74_200_000, eta_seconds=8)
         self.window.update_progress(progress)
-        self.window.receive_file_label.setText.assert_called_with("large-test.bin")
+        self.window.receive_file_label.setText.assert_not_called()
         self.window.receive_rate_label.setText.assert_called_with("70.8 MB/s")
         self.assertIn("8", self.window.transfer_duration_label.setText.call_args.args[0])
 
+    def test_activity_uses_only_the_current_transfer_id_and_direction(self):
+        window = self.window
+        for phase, label in (
+            (app.TransferPhase.MANIFEST, "Preparing files and checksums…"),
+            (app.TransferPhase.CONNECT, "Connecting…"),
+            (app.TransferPhase.APPROVAL, "Waiting for receiver approval…"),
+            (app.TransferPhase.STREAM, "Transferring…"),
+            (app.TransferPhase.VERIFY, "Verifying…"),
+        ):
+            window.update_transfer_activity(app.TransferActivity("send", "send", phase))
+            window.final_state_label.setText.assert_called_with(label)
+        window.final_state_label.reset_mock()
+        window.update_transfer_activity(app.TransferActivity("older", "send", app.TransferPhase.APPROVAL, "LAN"))
+        window.update_transfer_activity(app.TransferActivity("send", "receive", app.TransferPhase.VERIFY))
+        window.update_progress(SimpleNamespace(direction="send", transfer_id="older"))
+        window.finish_transfer_result(SimpleNamespace(transfer_id="older", succeeded=True, transferred_bytes=50))
+        window.finish_receive(SimpleNamespace(transfer_id="older", status="failed"))
+        window.final_state_label.setText.assert_not_called()
+        self.assertIsNone(window._last_progress)
+        self.assertEqual(window._session_bytes, {"send": 0, "receive": 0})
+        self.assertTrue(window.workflow_active)
+
+    def test_stale_incoming_radio_event_cannot_change_current_transfer(self):
+        window = self.window
+        window.workflow_active = False
+        window.receiving = True
+        window._incoming_request_id = "current"
+        window.handle_wifi_connected({**self.event, "attempt_id": None, "request_id": "old"})
+        window.handle_radio_event({"event": "wifi_direct_connection_status", "status": "DISCONNECTED",
+                                   "id": "endpoint", "request_id": "old"})
+        window.network.register_link.assert_not_called()
+        window.network.clear_links.assert_not_called()
+        self.assertTrue(window.receiving)
+
     def test_live_progress_waits_for_integrity_before_100_percent(self):
-        progress = SimpleNamespace(percent=100, direction="send", current_file="notes.txt",
+        progress = SimpleNamespace(percent=100, direction="send", transfer_id="send", current_file="notes.txt",
                                    file_index=1, total_files=1, files_completed=1,
                                    bytes_transferred=100, total_bytes=100,
                                    bytes_per_second=50, eta_seconds=0)
@@ -580,14 +627,17 @@ class WorkflowTests(unittest.TestCase):
                      "receive_details"):
             setattr(self.window, name, Mock())
         progress = SimpleNamespace(
-            direction="receive", percent=50, current_file="movie.mp4", file_index=2,
+            direction="receive", transfer_id="receive", percent=50, current_file="movie.mp4", file_index=2,
             total_files=4, files_completed=1, bytes_transferred=512,
             total_bytes=1024, bytes_per_second=256, eta_seconds=2,
         )
+        self.window.workflow_active = False
+        self.window.receiving = True
+        self.window._receive_transfer_id = "receive"
         app.MainWindow.update_progress(self.window, progress)
         self.window.progress.setValue.assert_called_once_with(50)
-        self.window.receive_file_label.setText.assert_called_once_with("4 files")
-        self.window.receive_summary_label.setText.assert_called_once_with("512 B / 1.0 KB")
+        self.window.receive_file_label.setText.assert_not_called()
+        self.window.receive_summary_label.setText.assert_called_once_with("512 B / 1.0 KB  ·  1/4 files")
         self.window.receive_rate_label.setText.assert_called_once_with("256 B/s")
         self.window.transfer_duration_label.setText.assert_called_once_with("2s remaining")
         self.window.receive_details.show.assert_called_once_with()
@@ -648,15 +698,16 @@ class WorkflowTests(unittest.TestCase):
     def test_auto_accepted_receive_enters_busy_state(self):
         self.window.workflow_active = False
         self.window.receiving = False
-        app.MainWindow.begin_receive(self.window)
+        app.MainWindow.begin_receive(self.window, {"transfer_id": "receive"})
         self.assertTrue(self.window.receiving)
         self.window.set_busy.assert_called_once_with(True)
 
     def test_receive_completion_is_shown_after_workflow_reset(self):
         self.window.receiving = True
         self.window.reset_workflow = Mock()
+        self.window._receive_transfer_id = "receive"
         completion = SimpleNamespace(
-            file_count=2, files=("one.txt", "two.txt"), total_bytes=12,
+            transfer_id="receive", file_count=2, files=("one.txt", "two.txt"), total_bytes=12,
             received_bytes=12, status="completed", elapsed_seconds=4.0,
             stream_seconds=2.0, method=None,
             sender_name="Office Laptop",
@@ -666,26 +717,31 @@ class WorkflowTests(unittest.TestCase):
         app.MainWindow.finish_receive(self.window, completion)
 
         self.window.reset_workflow.assert_called_once_with(reset_link=False)
-        self.window.final_state_label.setText.assert_called_with("✓ Received from Office Laptop")
+        self.window.final_state_label.setText.assert_called_with("✓ Completed")
+        self.window.transfer_context_label.setText.assert_called_with("Received from Office Laptop")
         self.window.open_folder_button.setVisible.assert_called_with(True)
 
     def test_session_counts_success_once_per_direction_and_transfer_id(self):
         self.window.finish_transfer = Mock()
         self.window._show_final_transfer = Mock()
-        sent = SimpleNamespace(succeeded=True, transfer_id="same", transferred_bytes=7,
+        sent = SimpleNamespace(transfer_id="same", succeeded=True, transferred_bytes=7,
                                total_bytes=100, files=("file",), method=None)
+        self.window._send_transfer_id = sent.transfer_id
         self.window.finish_transfer_result(sent)
         self.window.finish_transfer_result(sent)
         self.assertEqual(self.window._session_bytes["send"], 7)
         self.assertEqual(self.window._show_final_transfer.call_count, 1)
-        self.window.receiving = False
+        self.window.workflow_active = False
+        self.window.receiving = True
+        self.window._receive_transfer_id = "same"
+        self.window.reset_workflow = Mock(side_effect=lambda **_kwargs: setattr(self.window, "receiving", False))
         received = SimpleNamespace(status="completed", transfer_id="same", received_bytes=5,
                                    total_bytes=99, sender_name="Peer", destination="", files=())
         self.window.finish_receive(received)
         self.window.finish_receive(received)
         self.assertEqual(self.window._session_bytes, {"send": 7, "receive": 5})
         self.assertEqual(self.window._show_final_transfer.call_count, 2)
-        failed = SimpleNamespace(succeeded=False, cancelled=True, transfer_id="failed",
+        failed = SimpleNamespace(transfer_id="failed", succeeded=False, cancelled=True,
                                  transferred_bytes=9, total_bytes=9)
         self.window.finish_transfer_result(failed)
         declined = SimpleNamespace(status="declined", transfer_id="declined", received_bytes=3,
@@ -702,7 +758,7 @@ class WorkflowTests(unittest.TestCase):
         self.window._update_network_status = Mock()
         self.window.clear_completed_transfer()
         self.window.receive_file_label.setText.assert_called_with("Transfer status")
-        self.window.transfer_context_label.setText.assert_called_with("No active transfers")
+        self.window.final_state_label.setText.assert_called_with("Idle")
         self.window.receive_summary_label.setText.assert_called_with("Sent 23 B")
         self.window.receive_rate_label.setText.assert_called_with("Received 42 B")
         self.window.receive_details.show.assert_called()
@@ -762,7 +818,7 @@ class WorkflowTests(unittest.TestCase):
 
             with patch.object(app.time, "monotonic", return_value=14.2):
                 app.MainWindow.finish_transfer_result(
-                    self.window, SimpleNamespace(succeeded=True, files=("report.pdf",),
+                    self.window, SimpleNamespace(transfer_id="send", succeeded=True, files=("report.pdf",),
                                                  total_bytes=7, transferred_bytes=7,
                                                  elapsed_seconds=4.2, stream_seconds=2.0,
                                                  method=None)
@@ -772,14 +828,15 @@ class WorkflowTests(unittest.TestCase):
         self.window.progress.setValue.assert_called_with(100)
         self.window.receive_rate_label.setText.assert_called_with("Avg 4 B/s")
         self.window.transfer_duration_label.setText.assert_called_with("2.0 s")
-        self.window.final_state_label.setText.assert_called_with("✓ Sent to Office Laptop")
+        self.window.final_state_label.setText.assert_called_with("✓ Completed")
+        self.window.transfer_context_label.setText.assert_called_with("Sent to Office Laptop")
         self.window.dismiss_button.show.assert_called_once_with()
         self.window.finish_transfer.assert_called_once_with(True)
 
     def test_failed_send_does_not_show_success_popup(self):
         self.window.finish_transfer = Mock()
         app.QMessageBox.information = Mock()
-        result = SimpleNamespace(succeeded=False, cancelled=True)
+        result = SimpleNamespace(transfer_id="send", succeeded=False, cancelled=True)
 
         app.MainWindow.finish_transfer_result(self.window, result)
 
@@ -790,27 +847,27 @@ class WorkflowTests(unittest.TestCase):
     def test_declined_send_keeps_zero_progress_and_reason(self):
         self.window.finish_transfer = Mock()
         self.window.set_transfer_transport = Mock()
-        result = SimpleNamespace(succeeded=False, cancelled=False, may_fallback=False,
+        result = SimpleNamespace(transfer_id="send", succeeded=False, cancelled=False, may_fallback=False,
                                  phase="receiver_approval", message="Transfer declined",
                                  files=("notes.txt",), total_bytes=100,
                                  transferred_bytes=0, elapsed_seconds=3.0,
                                  stream_seconds=None, method="LAN")
         self.window.finish_transfer_result(result)
-        self.window.final_state_label.setText.assert_called_with("– Declined: Transfer declined")
+        self.window.final_state_label.setText.assert_called_with("– Declined")
         self.window.progress.setValue.assert_called_with(0)
         self.window.finish_transfer.assert_called_once_with(False)
 
     def test_failed_verification_never_leaves_progress_at_100(self):
         self.window.finish_transfer = Mock()
         self.window.set_transfer_transport = Mock()
-        result = SimpleNamespace(succeeded=False, cancelled=False, may_fallback=False,
+        result = SimpleNamespace(transfer_id="send", succeeded=False, cancelled=False, may_fallback=False,
                                  phase="receiver_verification", message="File integrity verification failed",
                                  files=("notes.txt",), total_bytes=100,
                                  transferred_bytes=100, elapsed_seconds=5.0,
                                  stream_seconds=2.0, method="Ethernet")
         self.window.finish_transfer_result(result)
         self.window.progress.setValue.assert_called_with(99)
-        self.window.receive_summary_label.setText.assert_called_with("100 B / 100 B (99%)")
+        self.window.receive_summary_label.setText.assert_called_with("100 B / 100 B")
         self.window.final_state_label.setText.assert_called_with(
             "✕ Failed: File integrity verification failed")
 
@@ -818,13 +875,14 @@ class WorkflowTests(unittest.TestCase):
         self.window.receiving = True
         self.window.reset_workflow = Mock()
         self.window.set_transfer_transport = Mock()
-        completion = SimpleNamespace(status="declined", reason="Transfer declined",
+        self.window._receive_transfer_id = "receive"
+        completion = SimpleNamespace(transfer_id="receive", status="declined", reason="Transfer declined",
                                      sender_name="Peer", files=("notes.txt",),
                                      total_bytes=100, received_bytes=0,
                                      elapsed_seconds=2.0, stream_seconds=None,
                                      method="LAN", destination="")
         self.window.finish_receive(completion)
-        self.window.final_state_label.setText.assert_called_with("– Declined: Transfer declined")
+        self.window.final_state_label.setText.assert_called_with("– Declined")
         self.window.progress.setValue.assert_called_with(0)
         self.window.open_folder_button.setVisible.assert_called_with(False)
 
