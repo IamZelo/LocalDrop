@@ -257,6 +257,10 @@ class WorkflowTests(unittest.TestCase):
         w.application_status = Mock()
         w.discovery = None
         w._discovery_start_failed = False
+        w._active_warnings = {}
+        w._dismissed_warnings = set()
+        w._render_application_warnings = Mock()
+        w._radio_scan_failed = False
         w._network_problem = False
         w._last_ethernet_state = None
         w._waiting_warned = False
@@ -450,7 +454,7 @@ class WorkflowTests(unittest.TestCase):
         self.window.store.peers.return_value = [
             {"device_id": "offline", "name": "Offline", "alias": "Saved name"}]
         self.window.lan_peers = {"online": app.DiscoveredPeer(
-            "service", "192.168.1.2", 43123, "online", "Online")}
+            "service", "192.168.1.2", 43123, "online", "Online", physical_ethernet=True)}
         self.window.radio_peers = {"endpoint": {"device_id": "candidate", "name": "Candidate"}}
         self.window.refresh_nearby_devices = app.MainWindow.refresh_nearby_devices.__get__(self.window)
         self.window.refresh_nearby_devices()
@@ -777,33 +781,38 @@ class WorkflowTests(unittest.TestCase):
         self.window.receive_rate_label.setText.assert_called_with("↓ Received 42 B")
         self.window.receive_details.show.assert_called()
 
-    def test_status_tooltip_stacks_current_issues_and_allows_recurrence(self):
+    def test_nonblocking_warnings_stack_and_recur_after_resolution(self):
         w = self.window
+        w.radio_ready = False
         w.show_transfer_message("LAN discovery unavailable: Startup failed")
         w.application_status.setAccessibleName.assert_called_with("Attention")
         w.application_status.setToolTip.assert_called_with("Nearby discovery is unavailable.")
-        w.discovery = Mock(transitioning=False)
+        w.discovery = Mock(transitioning=False, info=SimpleNamespace(addresses=[b"local"]))
         w.identity.fallback_storage = True
         w.radio_status.text.return_value = "Wi-Fi Direct unavailable"
         w._refresh_application_status()
-        w.application_status.setAccessibleName.assert_called_with("Attention")
-        w.application_status.setToolTip.assert_called_with(
-            "Wi-Fi Direct is unavailable. LAN sharing may still work.<br>"
-            "System keychain unavailable. Identity keys use local file permissions."
-        )
+        w.application_status.setAccessibleName.assert_called_with("Ready")
+        self.assertEqual(set(w._active_warnings), {"radio", "keychain"})
+        w.dismiss_warning("radio")
+        w._refresh_application_status()
+        self.assertEqual(w._dismissed_warnings, {"radio"})
+        self.assertIn("keychain", w._active_warnings)
+        w.discovery.transitioning = True
+        w._refresh_application_status()
+        w.application_status.setAccessibleName.assert_called_with("Connecting")
+        w.discovery.transitioning = False
         w.radio_status.text.return_value = "Wi-Fi Direct ready"
         w._refresh_application_status()
-        w.application_status.setToolTip.assert_called_with(
-            "System keychain unavailable. Identity keys use local file permissions."
-        )
+        self.assertEqual(set(w._active_warnings), {"keychain"})
+        self.assertFalse(w._dismissed_warnings)
         w.identity.fallback_storage = False
         w._refresh_application_status()
         w.application_status.setAccessibleName.assert_called_with("Ready")
         w.application_status.setToolTip.assert_called_with("")
         w.radio_status.text.return_value = "Wi-Fi Direct unavailable"
         w._refresh_application_status()
-        w.application_status.setAccessibleName.assert_called_with("Attention")
-        w.application_status.setToolTip.assert_called_with("Wi-Fi Direct is unavailable. LAN sharing may still work.")
+        w.application_status.setAccessibleName.assert_called_with("Ready")
+        self.assertEqual(set(w._active_warnings), {"radio"})
 
     def test_successful_send_keeps_details_without_popup(self):
         with tempfile.TemporaryDirectory() as directory:

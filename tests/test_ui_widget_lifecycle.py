@@ -246,6 +246,9 @@ class WidgetLifecycleTests(unittest.TestCase):
             window.selected_endpoint = None
             window.discovery = SimpleNamespace(transitioning=False, info=SimpleNamespace(addresses=[b'local']))
             window._discovery_start_failed = window._network_problem = window._waiting_warned = False
+            window._active_warnings = {}
+            window._dismissed_warnings = set()
+            window._radio_scan_failed = False
             window._last_ethernet_state = None
             window.radio_ready = True
             window.refresh_in_progress = False
@@ -394,7 +397,7 @@ class WidgetLifecycleTests(unittest.TestCase):
                 assert window.receive_file_label.y() < window.progress.y() < window.final_state_label.y()
                 assert window.receive_summary_label.y() < window.final_state_label.y()
                 assert window.application_status.isVisible()
-                assert window.application_status.accessibleName() == 'Attention'
+                assert window.application_status.accessibleName() == 'Ready'
                 assert window.application_status.geometry().bottom() < window.receive_details.geometry().top()
                 assert window.cancel_button.isVisible() and not window.downloads_button.isVisible()
                 status_y = window.final_state_label.y()
