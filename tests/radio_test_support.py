@@ -51,7 +51,7 @@ def load(name):
         widgets = module("PySide6.QtWidgets", **{key: type(key, (), {}) for key in
             ("QApplication", "QFileDialog", "QHBoxLayout", "QLabel", "QListWidget", "QListWidgetItem",
              "QMainWindow", "QMessageBox", "QProgressBar", "QPushButton", "QVBoxLayout", "QWidget",
-             "QCheckBox", "QInputDialog", "QMenu", "QStyle", "QToolButton")})
+             "QCheckBox", "QInputDialog", "QMenu", "QStyle", "QToolButton", "QSizePolicy")})
         replacements.update({"PySide6": module("PySide6"), "PySide6.QtCore": core,
             "PySide6.QtGui": gui, "PySide6.QtWidgets": widgets,
             "qasync": module("qasync", QEventLoop=Mock()),

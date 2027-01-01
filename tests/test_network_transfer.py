@@ -71,6 +71,27 @@ class NetworkTransferTests(unittest.TestCase):
         )
         self.assertFalse(self.manager._send_lock.locked())
 
+    def test_approval_wait_is_excluded_from_final_stream_duration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "example.txt"
+            path.write_bytes(b"file contents")
+            replies = iter([{"accepted": True}, {"status": "complete"}])
+
+            def delayed_decision(_sock):
+                response = next(replies)
+                if "accepted" in response:
+                    time.sleep(0.02)
+                return "json", response
+
+            with patch.object(network.threading, "Thread", InlineThread), patch.object(
+                network, "recv_frame", side_effect=delayed_decision
+            ):
+                self.manager.send_files(self.peer, [path], expected_public_key="key")
+        result = self.manager.callbacks.result_finished.call_args.args[0]
+        self.assertTrue(result.succeeded)
+        self.assertGreater(result.elapsed_seconds - result.stream_seconds, 0.015)
+        self.assertEqual(result.transferred_bytes, len(b"file contents"))
+
     def test_decline_does_not_send_file_chunks(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "example.txt"

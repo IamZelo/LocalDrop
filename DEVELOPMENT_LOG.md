@@ -132,3 +132,37 @@ passed with `python -m unittest discover -s tests -v`, and
 `python -m compileall -q secure_share tests` passed. Two-computer physical
 acceptance and Python 3.12 validation remain pending on the separate PC. No
 firewall configuration was changed.
+
+## E02.4 — compact transfer panel and readiness diagnostics
+
+The user's latest two-computer test confirmed LAN → direct Ethernet → LAN
+recovery without restarting. This pass kept that discovery and authorization
+behavior intact.
+
+- Moved active progress, confirmed transport, file/peer details, live speed,
+  ETA, and Cancel into the existing transfer panel. The application network
+  status now sits above the device list and hides during a transfer. Removed
+  the permanent approval hint and bottom status line. Waiting for approval is
+  shown only during that stage.
+- The same panel now presents a compact final result with a close button and
+  receiver Open folder action. It keeps actual bytes and progress for failed,
+  cancelled, and declined transfers. Completion has one success title and no
+  visible integrity label or popup. Buttons retain fixed compact sizing;
+  long names cannot force the window wider.
+- Sender and receiver now measure final data-transfer duration from the same
+  monotonic stream interval used for average speed. Manifest preparation,
+  approval waiting, and result presentation are excluded from the displayed
+  performance interval. The measured values are saved in the result object.
+- Readiness verification no longer prints duplicate DEBUG tracebacks from
+  both connection and probe layers. A successful preferred route stops further
+  probing; failed endpoints use bounded backoff, cleared on network generation
+  changes, while alternate routes remain eligible. Unchanged route ranking
+  and authorization renewal logs are deduplicated without changing route
+  authorization or filtering virtual interfaces by name.
+
+Automated validation on this Windows Python 3.14 host: 157 unittest tests
+passed and `python -m compileall -q secure_share tests` passed. An offscreen
+PySide6 layout smoke check using the project environment verified active and
+all four final states at 420 px width, including a long filename and compact
+controls. Two-computer UI validation remains a manual check. No firewall or
+network configuration was changed.

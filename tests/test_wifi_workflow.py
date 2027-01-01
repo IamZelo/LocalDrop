@@ -84,6 +84,34 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.window.lan_peers, {"peer": peer})
         self.window.refresh_nearby_devices.assert_called_once()
 
+    def test_preferred_probe_success_skips_lower_priority_route(self):
+        preferred = self._availability_peer()
+        alternate = app.DiscoveredPeer("other", "192.168.1.22", 43123, "peer", "Peer", "key")
+        self.window.network.verify_route.return_value = True
+        self.window._verify_peer_routes(0, "peer", [preferred, alternate])
+        self.window.network.verify_route.assert_called_once_with(preferred)
+
+    def test_failed_endpoint_backoff_keeps_alternate_and_resets_on_network_change(self):
+        preferred = self._availability_peer()
+        alternate = app.DiscoveredPeer("other", "192.168.1.22", 43123, "peer", "Peer", "key")
+        self.window.candidate_peers = {"peer": preferred}
+        self.window.handle_peer_verification({"generation": 0, "device_id": "peer",
+                                              "route": preferred, "verified": False})
+        key = ("peer", preferred.host, preferred.port)
+        self.assertGreater(self.window._endpoint_probe_retry_at[key], time.monotonic())
+        self.window._candidate_lan_routes = Mock(return_value=[preferred, alternate])
+        self.window._schedule_peer_verifications()
+        self.assertEqual(self.window._verification_pool.submit.call_args.args[-1], [alternate])
+        self.window.discovery.generation = 1
+        self.window.discovery.transitioning = True
+        with patch.object(app, "rank_lan_routes", return_value=[]), patch.object(
+            app, "adapter_states", return_value=[]
+        ):
+            self.window.handle_discovery({"peers": [], "generation": 1,
+                                          "transitioning": True, "reason": "transition",
+                                          "changed_interfaces": {3}})
+        self.assertEqual(self.window._endpoint_probe_retry_at, {})
+
     def test_old_discovery_and_probe_results_cannot_restore_availability(self):
         peer = self._availability_peer()
         self.window.discovery.generation = 1
@@ -178,9 +206,12 @@ class WorkflowTests(unittest.TestCase):
         w = self.window
         for name in ("network", "store", "status", "progress", "radio", "scan_timer", "radio_status", "identity",
                      "receive_file_label", "receive_summary_label", "receive_rate_label", "final_state_label",
-                     "dismiss_button", "open_folder_button", "transport_badge"):
+                     "transfer_context_label", "transfer_duration_label",
+                     "dismiss_button", "open_folder_button", "cancel_button", "transport_badge"):
             setattr(w, name, Mock())
         w.store.peer.return_value = None
+        w.palette = Mock()
+        w.palette.return_value.color.return_value.lightness.return_value = 200
         w.identity.device_id = "self"
         w.workflow_active = True
         w.receiving = False
@@ -205,6 +236,9 @@ class WorkflowTests(unittest.TestCase):
         w._verification_pending = set()
         w._verification_retry_at = {}
         w._verification_failures = {}
+        w._endpoint_probe_failures = {}
+        w._endpoint_probe_retry_at = {}
+        w._last_ranked_routes = {}
         w._verification_pool = Mock()
         w._closing = False
         w._waiting_lan = False
@@ -474,8 +508,9 @@ class WorkflowTests(unittest.TestCase):
                                    bytes_transferred=620, total_bytes=1000,
                                    bytes_per_second=74_200_000, eta_seconds=8)
         self.window.update_progress(progress)
-        self.window.receive_file_label.setText.assert_called_with("Sending large-test.bin  ·  File 1 of 1")
-        self.assertIn("8", self.window.receive_rate_label.setText.call_args.args[0])
+        self.window.receive_file_label.setText.assert_called_with("large-test.bin")
+        self.window.receive_rate_label.setText.assert_called_with("70.8 MB/s")
+        self.assertIn("8", self.window.transfer_duration_label.setText.call_args.args[0])
 
     def test_live_progress_waits_for_integrity_before_100_percent(self):
         progress = SimpleNamespace(percent=100, direction="send", current_file="notes.txt",
@@ -484,7 +519,7 @@ class WorkflowTests(unittest.TestCase):
                                    bytes_per_second=50, eta_seconds=0)
         self.window.update_progress(progress)
         self.window.progress.setValue.assert_called_with(99)
-        self.assertIn("99%", self.window.receive_summary_label.setText.call_args.args[0])
+        self.window.receive_summary_label.setText.assert_called_with("100 B / 100 B")
 
     def test_offline_trusted_device_can_be_revoked(self):
         item = Mock()
@@ -517,15 +552,10 @@ class WorkflowTests(unittest.TestCase):
         )
         app.MainWindow.update_progress(self.window, progress)
         self.window.progress.setValue.assert_called_once_with(50)
-        self.window.receive_file_label.setText.assert_called_once_with(
-            "Receiving movie.mp4  ·  File 2 of 4"
-        )
-        self.window.receive_summary_label.setText.assert_called_once_with(
-            "1 of 4 files complete  ·  512 B of 1.0 KB  ·  50%"
-        )
-        self.window.receive_rate_label.setText.assert_called_once_with(
-            "256 B/s  ·  2s remaining"
-        )
+        self.window.receive_file_label.setText.assert_called_once_with("4 files")
+        self.window.receive_summary_label.setText.assert_called_once_with("512 B / 1.0 KB")
+        self.window.receive_rate_label.setText.assert_called_once_with("256 B/s")
+        self.window.transfer_duration_label.setText.assert_called_once_with("2s remaining")
         self.window.receive_details.show.assert_called_once_with()
 
     def test_receive_status_has_ready_and_busy_states(self):
@@ -602,8 +632,7 @@ class WorkflowTests(unittest.TestCase):
         app.MainWindow.finish_receive(self.window, completion)
 
         self.window.reset_workflow.assert_called_once_with(reset_link=False)
-        self.window.status.setText.assert_called_with("Completed: 2 files from Office Laptop")
-        self.window.final_state_label.setText.assert_called_with("Completed · Integrity verified")
+        self.window.final_state_label.setText.assert_called_with("✓ Received from Office Laptop")
         self.window.open_folder_button.setVisible.assert_called_with(True)
 
     def test_successful_send_keeps_details_without_popup(self):
@@ -626,8 +655,9 @@ class WorkflowTests(unittest.TestCase):
 
         app.QMessageBox.information.assert_not_called()
         self.window.progress.setValue.assert_called_with(100)
-        self.window.receive_rate_label.setText.assert_called_with("Average 4 B/s  ·  Duration 4 seconds")
-        self.window.final_state_label.setText.assert_called_with("Completed · Integrity verified")
+        self.window.receive_rate_label.setText.assert_called_with("Avg 4 B/s")
+        self.window.transfer_duration_label.setText.assert_called_with("2.0 s")
+        self.window.final_state_label.setText.assert_called_with("✓ Sent to Office Laptop")
         self.window.dismiss_button.show.assert_called_once_with()
         self.window.finish_transfer.assert_called_once_with(True)
 
@@ -639,7 +669,7 @@ class WorkflowTests(unittest.TestCase):
         app.MainWindow.finish_transfer_result(self.window, result)
 
         app.QMessageBox.information.assert_not_called()
-        self.window.final_state_label.setText.assert_called_with("Cancelled")
+        self.window.final_state_label.setText.assert_called_with("– Cancelled")
         self.window.finish_transfer.assert_called_once_with(False)
 
     def test_declined_send_keeps_zero_progress_and_reason(self):
@@ -651,7 +681,7 @@ class WorkflowTests(unittest.TestCase):
                                  transferred_bytes=0, elapsed_seconds=3.0,
                                  stream_seconds=None, method="LAN")
         self.window.finish_transfer_result(result)
-        self.window.final_state_label.setText.assert_called_with("Declined · Transfer declined")
+        self.window.final_state_label.setText.assert_called_with("– Declined: Transfer declined")
         self.window.progress.setValue.assert_called_with(0)
         self.window.finish_transfer.assert_called_once_with(False)
 
@@ -665,9 +695,9 @@ class WorkflowTests(unittest.TestCase):
                                  stream_seconds=2.0, method="Ethernet")
         self.window.finish_transfer_result(result)
         self.window.progress.setValue.assert_called_with(99)
-        self.window.receive_summary_label.setText.assert_called_with("100 B of 100 B transferred  ·  99%")
+        self.window.receive_summary_label.setText.assert_called_with("100 B / 100 B (99%)")
         self.window.final_state_label.setText.assert_called_with(
-            "Failed · File integrity verification failed")
+            "✕ Failed: File integrity verification failed")
 
     def test_receiver_decline_keeps_inline_result(self):
         self.window.receiving = True
@@ -679,7 +709,7 @@ class WorkflowTests(unittest.TestCase):
                                      elapsed_seconds=2.0, stream_seconds=None,
                                      method="LAN", destination="")
         self.window.finish_receive(completion)
-        self.window.final_state_label.setText.assert_called_with("Declined · Transfer declined")
+        self.window.final_state_label.setText.assert_called_with("– Declined: Transfer declined")
         self.window.progress.setValue.assert_called_with(0)
         self.window.open_folder_button.setVisible.assert_called_with(False)
 

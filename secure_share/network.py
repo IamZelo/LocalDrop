@@ -365,7 +365,7 @@ class NetworkManager:
             return kind == "json" and response == {"type": "readiness_ack", "nonce": nonce}
         except (OSError, NetworkError, ValueError) as exc:
             logger.debug("Readiness verification failed device=%s remote=%s: %s",
-                         peer.device_id, peer.host, exc, exc_info=True)
+                         peer.device_id, peer.host, exc)
             return False
         finally:
             if sock is not None:
@@ -388,6 +388,8 @@ class NetworkManager:
     def sync_lan_routes(self, routes: list[DiscoveredPeer], now: float | None = None) -> None:
         """Renew visible LAN routes; allow short empty mDNS snapshots to recover."""
         current = time.monotonic() if now is None else now
+        if not hasattr(self, "_lan_auth_logged_at"):
+            self._lan_auth_logged_at = {}
         desired = {(route.host, f"mdns:{route.device_id}:{route.host}"): route
                    for route in routes}
         with self._link_condition:
@@ -396,9 +398,12 @@ class NetworkManager:
                 authorization = RouteAuthorization(route.host, Transport.LAN, key[1],
                                                    current + LAN_AUTH_TTL, route.local_interface)
                 self._authorizations[key] = authorization
-                logger.debug("LAN authorization %s remote=%s session=%s local=%s expires_at=%.3f",
-                             "renewed" if previous else "created", route.host, key[1],
-                             route.local_interface, authorization.expires_at)
+                if (previous is None or previous.local_address != route.local_interface or
+                        current - self._lan_auth_logged_at.get(key, float("-inf")) >= 60):
+                    logger.debug("LAN authorization %s remote=%s session=%s local=%s expires_at=%.3f",
+                                 "renewed" if previous else "created", route.host, key[1],
+                                 route.local_interface, authorization.expires_at)
+                    self._lan_auth_logged_at[key] = current
             for key, value in list(self._authorizations.items()):
                 if value.transport != Transport.LAN or key in desired or value.missing_since is not None:
                     continue
@@ -417,6 +422,8 @@ class NetworkManager:
                       and now - value.missing_since >= LAN_MISSING_GRACE else None)
             if reason:
                 del self._authorizations[key]
+                if hasattr(self, "_lan_auth_logged_at"):
+                    self._lan_auth_logged_at.pop(key, None)
                 logger.debug("Authorization removed transport=%s remote=%s session=%s "
                              "reason=%s expires_at=%.3f", value.transport.value, value.remote_address,
                              value.session_id, reason, value.expires_at)
@@ -443,6 +450,8 @@ class NetworkManager:
             for key, value in list(self._authorizations.items()):
                 if value.transport == Transport.LAN:
                     del self._authorizations[key]
+                    if hasattr(self, "_lan_auth_logged_at"):
+                        self._lan_auth_logged_at.pop(key, None)
                     logger.debug("Authorization removed transport=%s remote=%s session=%s "
                                  "reason=%s expires_at=%.3f", value.transport.value,
                                  value.remote_address, value.session_id, reason, value.expires_at)
@@ -456,6 +465,8 @@ class NetworkManager:
                 if value.local_address in current_addresses:
                     continue
                 del self._authorizations[key]
+                if hasattr(self, "_lan_auth_logged_at"):
+                    self._lan_auth_logged_at.pop(key, None)
                 logger.debug("Authorization removed transport=lan remote=%s session=%s "
                              "reason=network_interface_changed local=%s expires_at=%.3f",
                              value.remote_address, value.session_id, value.local_address,
@@ -891,6 +902,7 @@ class NetworkManager:
         _, end = recv_frame(sock)
         if end.get("type") != "transfer_end":
             raise NetworkError("Missing transfer terminator")
+        stream_finished_at = time.monotonic()
         send_control(sock, {"type": "result", "status": "complete"})
         self.store.record_transfer(offer["transfer_id"], sender["device_id"], "received",
                                    {"files": offer["files"], "transport": method.value}, "complete")
@@ -899,7 +911,7 @@ class NetworkManager:
                                  files=tuple(item["name"] for item in offer["files"]),
                                  received_bytes=received,
                                  elapsed_seconds=time.monotonic() - self._receive_offer_started_at,
-                                 stream_seconds=time.monotonic() - stream_started_at,
+                                 stream_seconds=stream_finished_at - stream_started_at,
                                  method=method.value)
 
     def close(self) -> None:

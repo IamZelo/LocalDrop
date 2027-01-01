@@ -8,6 +8,17 @@ from secure_share.route_readiness import rank_lan_routes
 
 
 class RouteReadinessTests(unittest.TestCase):
+    def test_route_decision_logs_only_when_source_changes(self):
+        peer = DiscoveredPeer("service", "192.168.1.22", 43123, "peer", "Peer")
+        states = [AdapterState("Wi-Fi", 8, 71, True, True,
+                               (("192.168.1.19", 24), ("192.168.1.21", 24)))]
+        route_readiness._route_log_state.clear()
+        with patch.object(route_readiness.logger, "debug") as debug:
+            rank_lan_routes([peer], states, lambda _host: "192.168.1.19")
+            rank_lan_routes([peer], states, lambda _host: "192.168.1.19")
+            rank_lan_routes([peer], states, lambda _host: "192.168.1.21")
+        self.assertEqual(debug.call_count, 2)
+
     def test_windows_without_connected_interfaces_has_no_lan_candidate(self):
         peer = DiscoveredPeer("service", "192.168.1.22", 43123, "peer", "Peer")
         with patch.object(route_readiness.sys, "platform", "win32"):

@@ -13,6 +13,20 @@ from .discovery import DiscoveredPeer
 from .ethernet import AdapterState, IF_TYPE_ETHERNET_CSMACD, adapter_states
 
 logger = logging.getLogger(__name__)
+_route_log_state: dict[tuple[str, int], tuple[str, str | None, int | None]] = {}
+
+
+def _log_route_state(route: DiscoveredPeer, decision: str, source: str | None = None,
+                     interface: int | None = None) -> None:
+    key = (route.host, route.port)
+    value = (decision, source, interface)
+    if _route_log_state.get(key) == value:
+        return
+    if len(_route_log_state) >= 256:
+        _route_log_state.clear()
+    _route_log_state[key] = value
+    logger.debug("LAN endpoint %s remote=%s:%d source=%s interface=%s",
+                 decision, route.host, route.port, source, interface)
 
 
 def routed_source(host: str) -> str | None:
@@ -34,6 +48,9 @@ def rank_lan_routes(routes: list[DiscoveredPeer],
     states = adapter_states() if states is None else states
     # Non-Windows platforms do not expose the Windows adapter snapshot.
     if not states:
+        if sys.platform == "win32":
+            for route in routes:
+                _log_route_state(route, "no_connected_interface")
         return list(routes) if sys.platform != "win32" else []
     available = {address: (state, prefix) for state in states if state.connected
                  for address, prefix in state.addresses}
@@ -42,6 +59,7 @@ def rank_lan_routes(routes: list[DiscoveredPeer],
         try:
             remote = ipaddress.IPv4Address(route.host)
         except ipaddress.AddressValueError:
+            _log_route_state(route, "invalid_address")
             continue
         source = source_for(route.host)
         # For a peer advertising a physical Ethernet endpoint, explicitly
@@ -58,21 +76,19 @@ def rank_lan_routes(routes: list[DiscoveredPeer],
         elif source in available:
             state, prefix = available[source]
             if remote not in ipaddress.IPv4Network((source, prefix), strict=False):
-                logger.debug("Skipping nonlocal endpoint remote=%s source=%s prefix=%d",
-                             route.host, source, prefix)
+                _log_route_state(route, "outside_local_subnet", source, state.interface_index)
                 continue
             priority = 1 if state.physical else 2
         else:
-            logger.debug("Skipping endpoint without current route remote=%s source=%s", route.host, source)
+            _log_route_state(route, "no_current_route", source)
             continue
         if remote.is_link_local != ipaddress.IPv4Address(source).is_link_local:
-            logger.debug("Skipping incompatible link-local endpoint remote=%s source=%s", route.host, source)
+            _log_route_state(route, "incompatible_link_local", source, state.interface_index)
             continue
         updated = (route if route.local_interface == source
                    and route.interface_index == state.interface_index else
                    replace(route, local_interface=source,
                            interface_index=state.interface_index))
         ranked.append((priority, updated))
-        logger.debug("Ranked endpoint remote=%s source=%s interface=%s priority=%d",
-                     route.host, source, state.interface_index, priority)
+        _log_route_state(route, "ranked", source, state.interface_index)
     return [route for _priority, route in sorted(ranked, key=lambda item: item[0])]

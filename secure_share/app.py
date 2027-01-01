@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -177,10 +178,11 @@ def _readable_duration(seconds: float | None) -> str:
 
 
 def _readable_elapsed(seconds: float) -> str:
+    if seconds < 1:
+        return f"{max(0.0, seconds):.2f} s"
+    if seconds < 60:
+        return f"{seconds:.1f} s"
     rounded = max(0, int(seconds + 0.5))
-    if rounded < 60:
-        unit = "second" if rounded == 1 else "seconds"
-        return f"{rounded} {unit}"
     minutes, remainder = divmod(rounded, 60)
     if minutes < 60:
         unit = "minute" if minutes == 1 else "minutes"
@@ -267,6 +269,33 @@ class DeviceSectionHeader(QWidget):
         title_label.setStyleSheet("font-size: 12px; font-weight: 700;")
         layout.addWidget(title_label)
 
+
+class ElidedLabel(QLabel):
+    """Keep long transfer names readable without increasing the panel width."""
+
+    def __init__(self):
+        super().__init__()
+        self._full_text = ""
+
+    def setText(self, text: str) -> None:
+        self._full_text = text
+        self.setToolTip(text)
+        self.setAccessibleName(text)
+        self._render_text()
+
+    def clear(self) -> None:
+        self._full_text = ""
+        super().clear()
+
+    def resizeEvent(self, event) -> None:
+        self._render_text()
+        super().resizeEvent(event)
+
+    def _render_text(self) -> None:
+        super().setText(self.fontMetrics().elidedText(
+            self._full_text, Qt.ElideMiddle, max(0, self.contentsRect().width())))
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -296,6 +325,9 @@ class MainWindow(QMainWindow):
         self._verification_pending: set[tuple[int, str]] = set()
         self._verification_retry_at: dict[str, float] = {}
         self._verification_failures: dict[str, int] = {}
+        self._endpoint_probe_failures: dict[tuple[str, str, int], int] = {}
+        self._endpoint_probe_retry_at: dict[tuple[str, str, int], float] = {}
+        self._last_ranked_routes: dict[str, tuple] = {}
         self._availability_grace_until = 0.0
         self._verification_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="peer-readiness")
         self.radio_ready = False
@@ -434,11 +466,15 @@ class MainWindow(QMainWindow):
         heading.setSpacing(2)
         title = QLabel("Local Secure Share")
         title.setStyleSheet("font-size: 25px; font-weight: 700")
+        title.setMinimumWidth(0)
+        title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         heading.addWidget(title)
         profile_row = QHBoxLayout()
         profile_row.setSpacing(4)
         self.profile_name = QLabel(self.identity.display_name)
         self.profile_name.setStyleSheet("color: #6b7280; font-size: 12px;")
+        self.profile_name.setMinimumWidth(0)
+        self.profile_name.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         profile_row.addWidget(self.profile_name)
         self.edit_profile_button = QToolButton()
         edit_icon = MaterialIcon("edit")
@@ -456,6 +492,8 @@ class MainWindow(QMainWindow):
         header.addStretch()
         self.receive_status = QLabel()
         self.receive_status.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.receive_status.setMinimumWidth(0)
+        self.receive_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         header.addWidget(self.receive_status)
         root.addLayout(header)
         self.update_receive_status("ready")
@@ -465,10 +503,14 @@ class MainWindow(QMainWindow):
         root.addWidget(self.file_list)
         device_header = QHBoxLayout()
         self.device_instruction = QLabel("Select device")
+        self.device_instruction.setMinimumWidth(0)
+        self.device_instruction.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         device_header.addWidget(self.device_instruction)
         device_header.addStretch()
         self.radio_status = QLabel("Wi-Fi Direct starting..." if sys.platform == "win32" else "")
         self.radio_status.setStyleSheet("color: #666")
+        self.radio_status.setMinimumWidth(0)
+        self.radio_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         if sys.platform == "win32":
             device_header.addWidget(self.radio_status)
         self.refresh_button = QToolButton()
@@ -491,57 +533,86 @@ class MainWindow(QMainWindow):
         self.devices.setContextMenuPolicy(Qt.CustomContextMenu)
         root.addWidget(self.devices)
 
+        self.receive_details = QWidget()
+        self.receive_details.setObjectName("transferPanel")
+        details_layout = QVBoxLayout(self.receive_details)
+        details_layout.setContentsMargins(12, 10, 12, 10)
+        details_layout.setSpacing(7)
+        title_row = QHBoxLayout()
+        self.receive_file_label = ElidedLabel()
+        self.receive_file_label.setStyleSheet("font-weight: 650;")
+        self.receive_file_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.receive_file_label.setMinimumWidth(0)
+        title_row.addWidget(self.receive_file_label, 1)
+        self.dismiss_button = QToolButton()
+        self.dismiss_button.setText("×")
+        self.dismiss_button.setToolTip("Dismiss transfer result")
+        self.dismiss_button.setAccessibleName("Dismiss transfer result")
+        self.dismiss_button.setFixedSize(26, 26)
+        self.dismiss_button.hide()
+        title_row.addWidget(self.dismiss_button)
+        details_layout.addLayout(title_row)
+        secondary_row = QHBoxLayout()
+        self.transfer_context_label = QLabel()
+        self.transfer_context_label.setStyleSheet("color: #9ca3af; font-size: 11px;")
+        self.transfer_context_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        secondary_row.addWidget(self.transfer_context_label, 1)
+        self.transport_badge = QLabel()
+        self.transport_badge.hide()
+        secondary_row.addWidget(self.transport_badge)
+        details_layout.addLayout(secondary_row)
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
-        progress_row = QHBoxLayout()
-        progress_row.addWidget(self.progress, 1)
-        self.transport_badge = QLabel()
-        self.transport_badge.hide()
-        progress_row.addWidget(self.transport_badge)
-        self.cancel_button = QPushButton("Cancel transfer")
-        self.cancel_button.hide()
-        progress_row.addWidget(self.cancel_button)
-        root.addLayout(progress_row)
-
-        self.receive_details = QWidget()
-        details_layout = QVBoxLayout(self.receive_details)
-        details_layout.setContentsMargins(12, 8, 12, 8)
-        details_layout.setSpacing(3)
-        self.receive_file_label = QLabel()
-        self.receive_file_label.setStyleSheet("font-weight: 650;")
+        self.progress.setFormat("%p%")
+        self.progress.setAccessibleName("Transfer progress")
+        details_layout.addWidget(self.progress)
+        self.final_state_label = QLabel()
+        self.final_state_label.setStyleSheet("font-weight: 650;")
+        self.final_state_label.setMinimumWidth(0)
+        self.final_state_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.final_state_label.hide()
+        details_layout.addWidget(self.final_state_label)
+        stats_row = QHBoxLayout()
+        stats_row.setSpacing(16)
         self.receive_summary_label = QLabel()
         self.receive_summary_label.setStyleSheet("color: #6b7280; font-size: 11px;")
         self.receive_rate_label = QLabel()
         self.receive_rate_label.setStyleSheet("color: #6b7280; font-size: 11px;")
-        self.final_state_label = QLabel()
-        self.final_state_label.setStyleSheet("font-weight: 650;")
-        details_layout.addWidget(self.receive_file_label)
-        details_layout.addWidget(self.receive_summary_label)
-        details_layout.addWidget(self.receive_rate_label)
-        details_layout.addWidget(self.final_state_label)
-        final_actions = QHBoxLayout()
+        self.transfer_duration_label = QLabel()
+        self.transfer_duration_label.setStyleSheet("color: #6b7280; font-size: 11px;")
+        for label in (self.receive_summary_label, self.receive_rate_label, self.transfer_duration_label):
+            label.setMinimumWidth(0)
+            label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+            stats_row.addWidget(label, 1)
+        details_layout.addLayout(stats_row)
+        actions = QHBoxLayout()
+        actions.addStretch()
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.setToolTip("Cancel this transfer")
+        self.cancel_button.setAccessibleName("Cancel transfer")
+        self.cancel_button.setFixedHeight(28)
+        self.cancel_button.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.cancel_button.hide()
+        actions.addWidget(self.cancel_button)
         self.open_folder_button = QPushButton("Open folder")
+        self.open_folder_button.setToolTip("Open the folder containing received files")
+        self.open_folder_button.setAccessibleName("Open received files folder")
+        self.open_folder_button.setFixedHeight(28)
+        self.open_folder_button.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.open_folder_button.hide()
-        final_actions.addWidget(self.open_folder_button)
-        self.dismiss_button = QPushButton("Dismiss")
-        self.dismiss_button.hide()
-        final_actions.addWidget(self.dismiss_button)
-        details_layout.addLayout(final_actions)
+        actions.addWidget(self.open_folder_button)
+        details_layout.addLayout(actions)
         self.receive_details.setStyleSheet(
-            "QWidget { border: 1px solid rgba(128, 128, 128, 70); "
+            "#transferPanel { border: 1px solid rgba(128, 128, 128, 70); "
             "border-radius: 8px; background: rgba(128, 128, 128, 18); }"
             "QLabel { border: none; background: transparent; }"
         )
         self.receive_details.hide()
         root.addWidget(self.receive_details)
-        self.status = QLabel("No internet or cloud service is used.")
+        self.status = QLabel("Finding nearby devices...")
         self.status.setWordWrap(True)
-        root.addWidget(self.status)
-
-        hint = QLabel("The receiver must accept the file offer before any file data is sent.")
-        hint.setStyleSheet("color: #666; font-size: 11px")
-        root.addWidget(hint)
+        root.insertWidget(root.indexOf(self.devices), self.status)
         if self.identity.fallback_storage:
             warning = QLabel("Warning: the OS keychain is unavailable; identity keys use local file permissions.")
             warning.setWordWrap(True)
@@ -550,7 +621,7 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
 
     def _connect_signals(self) -> None:
-        self.bridge.status_changed.connect(self.status.setText)
+        self.bridge.status_changed.connect(self.show_transfer_message)
         self.bridge.progress_changed.connect(self.update_progress)
         self.bridge.transfer_offer.connect(self.confirm_transfer)
         self.bridge.transfer_finished.connect(self.finish_transfer)
@@ -901,7 +972,36 @@ class MainWindow(QMainWindow):
         self.refresh_button.setEnabled(not busy and not self.refresh_in_progress)
         self.cancel_button.setVisible(busy)
         self.cancel_button.setEnabled(busy)
+        self.status.setVisible(not busy and not self.receive_details.isVisible())
+        if busy:
+            self.receive_details.show()
+            self.progress.show()
+            self.final_state_label.hide()
+            self.dismiss_button.hide()
+            self.open_folder_button.hide()
+            if not self.receive_file_label.text():
+                names = [path.name for path in self.paths if isinstance(path, Path)]
+                self.receive_file_label.setText(names[0] if len(names) == 1 else
+                                                f"{len(names)} files" if names else "Transfer")
+            self.transfer_context_label.setText(self._transfer_context())
         self.update_receive_status("busy" if busy else "ready")
+        self.receive_status.setVisible(not busy)
+
+    def _transfer_context(self) -> str:
+        direction = "Receiving from" if self.receiving else "Sending to"
+        peer = ((self._receive_info or {}).get("sender_name") if self.receiving else
+                (self.selected_endpoint or {}).get("name")) or "nearby device"
+        return f"{direction} {peer}"
+
+    @Slot(str)
+    def show_transfer_message(self, message: str) -> None:
+        self.status.setText(message)
+        if self.workflow_active or self.receiving:
+            if "waiting for the receiver to accept" in message.lower():
+                self.final_state_label.setText("Waiting for approval…")
+                self.final_state_label.show()
+            elif self.final_state_label.text() == "Waiting for approval…":
+                self.final_state_label.hide()
 
     @Slot()
     def cancel_transfer(self) -> None:
@@ -1048,8 +1148,11 @@ class MainWindow(QMainWindow):
         by_endpoint = {f"{route.host}:{route.port}": route for route in observed}
         ranked = self.store.rank_endpoints(device_id, list(by_endpoint))
         routes = rank_lan_routes([by_endpoint[endpoint] for endpoint in ranked])
-        logger.debug("Current LAN routes device=%s endpoints=%s", device_id,
-                     [(route.host, route.local_interface, route.interface_index) for route in routes])
+        signature = tuple((route.host, route.port, route.local_interface, route.interface_index)
+                          for route in routes)
+        if self._last_ranked_routes.get(device_id) != signature:
+            self._last_ranked_routes[device_id] = signature
+            logger.debug("Current LAN routes device=%s endpoints=%s", device_id, signature)
         return routes[:4]
 
     def _current_lan_routes(self, device_id: str) -> list[DiscoveredPeer]:
@@ -1167,6 +1270,7 @@ class MainWindow(QMainWindow):
         elif kind == "wifi_direct_connection_request":
             event["accepted"] = not self.workflow_active and not self.receiving
             if event["accepted"]:
+                self.reset_transfer_details()
                 self.receiving = True
                 self.incoming_radio_id = event.get("id")
                 if self.scan_timer:
@@ -1350,6 +1454,11 @@ class MainWindow(QMainWindow):
             self._availability_generation = generation
             self._availability_grace_until = time.monotonic() + 30
             self._verification_pending.clear()
+            self._endpoint_probe_failures.clear()
+            self._endpoint_probe_retry_at.clear()
+            self._verification_retry_at.clear()
+            self._verification_failures.clear()
+            self._last_ranked_routes.clear()
             active_route = getattr(self, "_active_lan_route", None)
             route_affected = (active_route is not None and
                               (active_route.interface_index in changed_interfaces or
@@ -1430,7 +1539,9 @@ class MainWindow(QMainWindow):
                 continue
             if any(now - checked < 45 for _route, checked in self._verified_routes.get(device_id, {}).values()):
                 continue
-            routes = self._candidate_lan_routes(device_id)[:2]
+            routes = [route for route in self._candidate_lan_routes(device_id)
+                      if now >= self._endpoint_probe_retry_at.get(
+                          (device_id, route.host, route.port), 0)][:2]
             if not routes:
                 continue
             self._verification_pending.add(key)
@@ -1457,6 +1568,8 @@ class MainWindow(QMainWindow):
                 if not self._closing:
                     self.bridge.peer_verified.emit({"generation": generation, "device_id": device_id,
                                                     "route": route, "verified": verified})
+                if verified:
+                    break
         finally:
             if not self._closing:
                 self.bridge.peer_verified.emit({"generation": generation, "device_id": device_id,
@@ -1484,7 +1597,13 @@ class MainWindow(QMainWindow):
                 self._verification_retry_at[device_id] = time.monotonic() + min(30, 5 * 2 ** (failures - 1))
             return
         route = event["route"]
-        if not event["verified"] or device_id not in self.candidate_peers:
+        if not event["verified"]:
+            endpoint = (device_id, route.host, route.port)
+            failures = self._endpoint_probe_failures.get(endpoint, 0) + 1
+            self._endpoint_probe_failures[endpoint] = failures
+            self._endpoint_probe_retry_at[endpoint] = time.monotonic() + min(30, 5 * 2 ** (failures - 1))
+            return
+        if device_id not in self.candidate_peers:
             return
         if getattr(self.discovery, "transitioning", False):
             return
@@ -1496,6 +1615,8 @@ class MainWindow(QMainWindow):
             logger.debug("Discarded stale route verification device=%s remote=%s", device_id, route.host)
             return
         self._verified_routes.setdefault(device_id, {})[(route.host, route.port)] = (route, time.monotonic())
+        self._endpoint_probe_failures.pop((device_id, route.host, route.port), None)
+        self._endpoint_probe_retry_at.pop((device_id, route.host, route.port), None)
         self._verification_failures.pop(device_id, None)
         self._verification_retry_at.pop(device_id, None)
         self._expire_verified_peers()
@@ -1625,18 +1746,19 @@ class MainWindow(QMainWindow):
         displayed_percent = min(progress.percent, 99)
         self.progress.setRange(0, 100)
         self.progress.setValue(displayed_percent)
-        verb = "Receiving" if progress.direction == "receive" else "Sending"
-        self.receive_file_label.setText(
-            f"{verb} {progress.current_file}  ·  File {progress.file_index} of {progress.total_files}"
-        )
+        self.receive_file_label.setText(progress.current_file if progress.total_files == 1 else
+                                        f"{progress.total_files} files")
+        self.receive_file_label.setToolTip(progress.current_file)
+        self.transfer_context_label.setText(self._transfer_context())
         self.receive_summary_label.setText(
-            f"{progress.files_completed} of {progress.total_files} files complete  ·  "
-            f"{_readable_size(progress.bytes_transferred)} of {_readable_size(progress.total_bytes)}  ·  "
-            f"{displayed_percent}%"
+            f"{_readable_size(progress.bytes_transferred)} / {_readable_size(progress.total_bytes)}"
         )
         speed = (_readable_size(progress.bytes_per_second) + "/s"
                  if progress.bytes_per_second > 0 else "Calculating speed…")
-        self.receive_rate_label.setText(f"{speed}  ·  {_readable_duration(progress.eta_seconds)}")
+        self.receive_rate_label.setText(speed)
+        self.transfer_duration_label.setText(_readable_duration(progress.eta_seconds))
+        self.final_state_label.hide()
+        self.progress.show()
         self.receive_details.show()
 
     def reset_transfer_details(self) -> None:
@@ -1645,10 +1767,15 @@ class MainWindow(QMainWindow):
         self.receive_file_label.clear()
         self.receive_summary_label.clear()
         self.receive_rate_label.clear()
+        self.transfer_duration_label.clear()
+        self.transfer_context_label.clear()
         self.final_state_label.clear()
+        self.final_state_label.setStyleSheet("font-weight: 650;")
+        self.final_state_label.hide()
         self.dismiss_button.hide()
         self.open_folder_button.hide()
         self.receive_details.hide()
+        self.status.show()
 
     def clear_completed_transfer(self) -> None:
         if self.workflow_active or self.receiving:
@@ -1677,26 +1804,40 @@ class MainWindow(QMainWindow):
             percent = min(percent, 99)
         self.progress.setRange(0, 100)
         self.progress.setValue(percent)
+        self.progress.hide()
         file_word = "file" if len(files) == 1 else "files"
         name = files[0] if len(files) == 1 else f"{len(files)} {file_word}"
         verb = "Sent" if direction == "send" else "Received"
         relation = "to" if direction == "send" else "from"
-        self.receive_file_label.setText(f"{verb} {name} {relation} {peer_name}")
+        self.receive_file_label.setText(name)
+        self.receive_file_label.setToolTip(", ".join(files))
+        self.transfer_context_label.clear()
         self.receive_summary_label.setText(
-            f"{_readable_size(transferred_bytes)} of {_readable_size(total_bytes)} transferred  ·  {percent}%"
+            _readable_size(total_bytes) if state == "Completed" else
+            f"{_readable_size(transferred_bytes)} / {_readable_size(total_bytes)} ({percent}%)"
         )
         speed = (_readable_size(transferred_bytes / stream_seconds) + "/s"
                  if stream_seconds and stream_seconds > 0 else "unavailable")
-        duration = _readable_elapsed(elapsed_seconds) if elapsed_seconds is not None else "unavailable"
-        self.receive_rate_label.setText(f"Average {speed}  ·  Duration {duration}")
-        integrity = " · Integrity verified" if state == "Completed" else ""
-        self.final_state_label.setText(f"{state}{integrity}" + (f" · {reason}" if reason else ""))
+        duration = _readable_elapsed(stream_seconds) if stream_seconds is not None else "unavailable"
+        self.receive_rate_label.setText(f"Avg {speed}")
+        self.transfer_duration_label.setText(duration)
+        icon = {"Completed": "✓", "Failed": "✕", "Cancelled": "–", "Declined": "–"}.get(state, "–")
+        title = (f"{verb} {relation} {peer_name}" if state == "Completed" else
+                 f"{state}: {reason}" if reason else state)
+        self.final_state_label.setText(f"{icon} {title}")
+        dark_theme = self.palette().color(QPalette.Base).lightness() < 128
+        color = (("#86efac" if dark_theme else "#15803d") if state == "Completed" else
+                 ("#fca5a5" if dark_theme else "#b91c1c") if state == "Failed" else
+                 ("#d1d5db" if dark_theme else "#4b5563"))
+        self.final_state_label.setStyleSheet(f"font-weight: 650; color: {color};")
+        self.final_state_label.show()
+        self.final_state_label.setToolTip(reason)
         self._final_folder = destination or None
         self.open_folder_button.setVisible(bool(destination and direction == "receive"))
         self.dismiss_button.show()
+        self.cancel_button.hide()
         self.receive_details.show()
-        self.status.setText(f"{state}: {name} {relation} {peer_name}" +
-                            (f" · {reason}" if reason else ""))
+        self.status.hide()
 
     @Slot(object)
     def begin_receive(self, offer_info=None) -> None:

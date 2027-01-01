@@ -92,8 +92,8 @@ explicit session negotiation; they are never marked Online by the scan alone.
 Transfers end in the inline status panel without completion popups. It retains
 the last result until dismissed or the next transfer starts, including file
 count/name, peer, direction, confirmed transport, actual bytes, final progress,
-measured average streaming speed and elapsed duration, outcome, and integrity
-verification on success. Failed, cancelled, and declined transfers keep their
+measured average streaming speed and data-transfer duration, and outcome.
+Integrity verification remains enforced internally. Failed, cancelled, and declined transfers keep their
 actual progress and reason. A completed receive offers **Open folder**.
 
 To check E02.3 on two Windows computers while both apps remain open:

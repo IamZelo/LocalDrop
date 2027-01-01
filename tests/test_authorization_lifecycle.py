@@ -182,6 +182,16 @@ class AuthorizationLifecycleTests(unittest.TestCase):
         finally:
             self.manager._receive_lock.release()
 
+    def test_unchanged_authorization_renewal_is_logged_periodically(self):
+        with self.assertLogs("secure_share.network", level="DEBUG") as logs:
+            self.manager.sync_lan_routes([self.route], now=10)
+            self.manager.sync_lan_routes([self.route], now=15)
+            self.manager.sync_lan_routes([self.route], now=75)
+        renewals = [entry for entry in logs.output if "LAN authorization" in entry]
+        self.assertEqual(len(renewals), 2)
+        self.assertIn("created", renewals[0])
+        self.assertIn("renewed", renewals[1])
+
     def test_authorization_logs_removal_reason_and_expiry(self):
         with self.assertLogs("secure_share.network", level="DEBUG") as logs:
             self.manager.sync_lan_routes([self.route], now=10)
