@@ -206,9 +206,9 @@ class WorkflowTests(unittest.TestCase):
         w = self.window
         for name in ("network", "store", "status", "progress", "radio", "scan_timer", "radio_status", "identity",
                      "receive_file_label", "receive_summary_label", "receive_rate_label", "final_state_label",
-                     "transfer_context_label", "transfer_duration_label",
+                     "transfer_duration_label",
                      "dismiss_button", "open_folder_button", "cancel_button", "transport_badge", "downloads_button",
-                     "_transfer_title_row"):
+                     "idle_transfer_icon", "idle_transfer_separator", "transfer_separator"):
             setattr(w, name, Mock())
         w.store.peer.return_value = None
         w.receive_file_label.fontMetrics.return_value.horizontalAdvance.return_value = 100
@@ -718,8 +718,8 @@ class WorkflowTests(unittest.TestCase):
         app.MainWindow.finish_receive(self.window, completion)
 
         self.window.reset_workflow.assert_called_once_with(reset_link=False)
-        self.window.final_state_label.setText.assert_called_with("✓ Completed")
-        self.window.transfer_context_label.setText.assert_called_with("Received from Office Laptop")
+        self.window.final_state_label.setText.assert_called_with("Completed")
+        self.window.final_state_label.setToolTip.assert_called_with("Received from Office Laptop")
         self.window.open_folder_button.setVisible.assert_called_with(True)
 
     def test_session_counts_success_once_per_direction_and_transfer_id(self):
@@ -758,10 +758,10 @@ class WorkflowTests(unittest.TestCase):
         self.window.discovery = None
         self.window._update_network_status = Mock()
         self.window.clear_completed_transfer()
-        self.window.receive_file_label.setText.assert_called_with("Transfer status")
-        self.window.final_state_label.setText.assert_called_with("Idle")
-        self.window.receive_summary_label.setText.assert_called_with("Sent 23 B")
-        self.window.receive_rate_label.setText.assert_called_with("Received 42 B")
+        self.window.receive_file_label.setText.assert_called_with("No active transfers")
+        self.window.final_state_label.hide.assert_called()
+        self.window.receive_summary_label.setText.assert_called_with("↑ Sent 23 B")
+        self.window.receive_rate_label.setText.assert_called_with("↓ Received 42 B")
         self.window.receive_details.show.assert_called()
 
     def test_notification_dismissal_deduplication_and_recovery(self):
@@ -796,9 +796,9 @@ class WorkflowTests(unittest.TestCase):
         w.radio_status.text.return_value = "Wi-Fi Direct unavailable"
         with patch.object(app, "MaterialIcon"):
             w._update_network_status(False)
-            w.transport_badge.setText.assert_called_with("Needs attention")
+            w.transport_badge.hide.assert_called()
             w.dismiss_notification()
-            w.transport_badge.setText.assert_called_with("Ready")
+            self.assertIsNone(w._notification_key)
             w._update_network_status(False)
             self.assertEqual(w.notification_area.show.call_count, 1)
             w.radio_status.text.return_value = "Wi-Fi Direct ready"
@@ -829,8 +829,8 @@ class WorkflowTests(unittest.TestCase):
         self.window.progress.setValue.assert_called_with(100)
         self.window.receive_rate_label.setText.assert_called_with("Avg 4 B/s")
         self.window.transfer_duration_label.setText.assert_called_with("2.0 s")
-        self.window.final_state_label.setText.assert_called_with("✓ Completed")
-        self.window.transfer_context_label.setText.assert_called_with("Sent to Office Laptop")
+        self.window.final_state_label.setText.assert_called_with("Completed")
+        self.window.final_state_label.setToolTip.assert_called_with("Sent to Office Laptop")
         self.window.dismiss_button.show.assert_called_once_with()
         self.window.finish_transfer.assert_called_once_with(True)
 
@@ -842,7 +842,7 @@ class WorkflowTests(unittest.TestCase):
         app.MainWindow.finish_transfer_result(self.window, result)
 
         app.QMessageBox.information.assert_not_called()
-        self.window.final_state_label.setText.assert_called_with("– Cancelled")
+        self.window.final_state_label.setText.assert_called_with("Cancelled")
         self.window.finish_transfer.assert_called_once_with(False)
 
     def test_declined_send_keeps_zero_progress_and_reason(self):
@@ -854,7 +854,7 @@ class WorkflowTests(unittest.TestCase):
                                  transferred_bytes=0, elapsed_seconds=3.0,
                                  stream_seconds=None, method="LAN")
         self.window.finish_transfer_result(result)
-        self.window.final_state_label.setText.assert_called_with("– Declined")
+        self.window.final_state_label.setText.assert_called_with("Declined")
         self.window.progress.setValue.assert_called_with(0)
         self.window.finish_transfer.assert_called_once_with(False)
 
@@ -870,7 +870,7 @@ class WorkflowTests(unittest.TestCase):
         self.window.progress.setValue.assert_called_with(99)
         self.window.receive_summary_label.setText.assert_called_with("100 B / 100 B")
         self.window.final_state_label.setText.assert_called_with(
-            "✕ Failed: File integrity verification failed")
+            "Failed: File integrity verification failed")
 
     def test_receiver_decline_keeps_inline_result(self):
         self.window.receiving = True
@@ -883,7 +883,7 @@ class WorkflowTests(unittest.TestCase):
                                      elapsed_seconds=2.0, stream_seconds=None,
                                      method="LAN", destination="")
         self.window.finish_receive(completion)
-        self.window.final_state_label.setText.assert_called_with("– Declined")
+        self.window.final_state_label.setText.assert_called_with("Declined")
         self.window.progress.setValue.assert_called_with(0)
         self.window.open_folder_button.setVisible.assert_called_with(False)
 

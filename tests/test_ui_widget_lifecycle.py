@@ -177,9 +177,11 @@ class WidgetLifecycleTests(unittest.TestCase):
             window.resize(420, 580)
             window.show()
             application.processEvents()
-            assert window.final_state_label.text() == 'Idle'
+            assert window.receive_file_label.text() == 'No active transfers'
             assert window.downloads_button.isVisible()
-            assert window.final_state_label.geometry().center().y() == window.downloads_button.geometry().center().y()
+            assert window.receive_file_label.geometry().center().y() == window.downloads_button.geometry().center().y()
+            assert window.receive_summary_label.text() == '↑ Sent 0 B'
+            assert window.receive_rate_label.text() == '↓ Received 0 B'
             with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory, ThreadPoolExecutor(1) as pool:
                 window._selection_pool = pool
                 parent = Path(directory)
@@ -309,7 +311,8 @@ class WidgetLifecycleTests(unittest.TestCase):
                 assert window.receive_file_label.text() == '10 items'
                 assert window.progress.isVisible() and window.final_state_label.text() == 'Transferring…'
                 assert window.receive_file_label.y() < window.progress.y() < window.final_state_label.y()
-                assert window.receive_summary_label.y() < window.final_state_label.y() < window.notification_area.y()
+                assert window.receive_summary_label.y() < window.final_state_label.y()
+                assert window.receive_details.geometry().bottom() < window.notification_area.geometry().top()
                 assert window.cancel_button.isVisible() and not window.downloads_button.isVisible()
                 status_y = window.final_state_label.y()
                 window.update_progress(SimpleNamespace(
@@ -323,6 +326,9 @@ class WidgetLifecycleTests(unittest.TestCase):
                     method='LAN', destination=directory, file_count=1)
                 application.processEvents()
                 assert window.open_folder_button.isVisible() and not window.cancel_button.isVisible()
+                assert not window.progress.isVisible()
+                assert window.receive_file_label.geometry().center().y() == window.dismiss_button.geometry().center().y()
+                assert window.final_state_label.geometry().center().y() == window.open_folder_button.geometry().center().y()
                 assert 'Completed' in window.final_state_label.text()
             window.hide()
         """)
