@@ -44,6 +44,8 @@ class NetworkTransferTests(unittest.TestCase):
         m._receive_cancel_event = None
         m._send_socket = None
         m._receive_socket = None
+        m._worker_lock = threading.Lock()
+        m._clients = set()
         m.identity = Mock(device_id="sender", display_name="Sender", public_b64="public")
         m.identity.sign.return_value = "signature"
         m.store = Mock()
@@ -91,6 +93,7 @@ class NetworkTransferTests(unittest.TestCase):
         self.assertTrue(result.succeeded)
         self.assertGreater(result.elapsed_seconds - result.stream_seconds, 0.015)
         self.assertEqual(result.transferred_bytes, len(b"file contents"))
+        self.assertEqual(len(result.transfer_id), 32)
 
     def test_decline_does_not_send_file_chunks(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -227,6 +230,8 @@ class NetworkTransferTests(unittest.TestCase):
         manager._receive_cancel_event = None
         manager._send_socket = None
         manager._receive_socket = None
+        manager._worker_lock = threading.Lock()
+        manager._clients = set()
         manager.callbacks = Mock()
         manager._receive_files = Mock()
         wrapped = Mock()
@@ -372,5 +377,6 @@ class NetworkTransferTests(unittest.TestCase):
                           completion.total_bytes, completion.destination),
                          ("Sender", 1, len(payload), str(destination)))
         self.assertEqual(completion.received_bytes, len(payload))
+        self.assertEqual(completion.transfer_id, offer["transfer_id"])
         self.assertEqual(completion.status, "completed")
         self.manager.callbacks.accept_transfer.assert_not_called()

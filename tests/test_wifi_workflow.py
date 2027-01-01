@@ -207,9 +207,11 @@ class WorkflowTests(unittest.TestCase):
         for name in ("network", "store", "status", "progress", "radio", "scan_timer", "radio_status", "identity",
                      "receive_file_label", "receive_summary_label", "receive_rate_label", "final_state_label",
                      "transfer_context_label", "transfer_duration_label",
-                     "dismiss_button", "open_folder_button", "cancel_button", "transport_badge"):
+                     "dismiss_button", "open_folder_button", "cancel_button", "transport_badge", "downloads_button",
+                     "_transfer_title_row"):
             setattr(w, name, Mock())
         w.store.peer.return_value = None
+        w.receive_file_label.fontMetrics.return_value.horizontalAdvance.return_value = 100
         w.palette = Mock()
         w.palette.return_value.color.return_value.lightness.return_value = 200
         w.identity.device_id = "self"
@@ -222,6 +224,8 @@ class WorkflowTests(unittest.TestCase):
         w._receive_started_at = None
         w._receive_info = {}
         w._last_progress = None
+        w._session_bytes = {"send": 0, "receive": 0}
+        w._counted_transfers = set()
         w._final_folder = None
         w.attempt_id = "attempt"
         w.pending_radio_id = "endpoint"
@@ -416,7 +420,37 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertFalse(rows[0]["online"])
         self.assertTrue(rows[0]["candidate"])
-        self.window._add_device_section.assert_any_call("Wi-Fi Direct candidates")
+        self.window._add_device_section.assert_not_called()
+
+    def test_online_devices_precede_candidates_and_offline_devices(self):
+        self.window.devices = Mock()
+        self.window.device_instruction = Mock()
+        self.window._add_device_row = Mock()
+        self.window._add_device_section = Mock()
+        self.window.store.peers.return_value = [
+            {"device_id": "offline", "name": "Offline", "alias": "Saved name"}]
+        self.window.lan_peers = {"online": app.DiscoveredPeer(
+            "service", "192.168.1.2", 43123, "online", "Online")}
+        self.window.radio_peers = {"endpoint": {"device_id": "candidate", "name": "Candidate"}}
+        self.window.refresh_nearby_devices = app.MainWindow.refresh_nearby_devices.__get__(self.window)
+        self.window.refresh_nearby_devices()
+        rows = [call.args[0] for call in self.window._add_device_row.call_args_list]
+        self.assertEqual([row["device_id"] for row in rows], ["online", "candidate", "offline"])
+        self.assertEqual([row["detail"] for row in rows], ["LAN", "Wi-Fi Direct", ""])
+        self.assertEqual(rows[-1]["name"], "Saved name")
+        self.assertIsNone(rows[-1]["target"])
+        self.window._add_device_section.assert_called_once_with("Offline")
+
+    def test_idle_status_reports_network_failure_and_recovery(self):
+        self.window.workflow_active = False
+        self.window.discovery = Mock()
+        self.window.lan_peers = {"peer": Mock()}
+        self.window._network_problem = True
+        self.window._update_network_status(False)
+        self.assertIn("failed", self.window.status.setText.call_args.args[0])
+        self.window._network_problem = False
+        self.window._update_network_status(False)
+        self.assertIn("ready", self.window.status.setText.call_args.args[0])
 
     def test_waiting_transfer_can_be_cancelled(self):
         self.window._waiting_lan = True
@@ -494,9 +528,9 @@ class WorkflowTests(unittest.TestCase):
         self.window.set_transfer_transport(None)
         self.window.transport_badge.hide.assert_called_once()
         self.window.set_transfer_transport(app.TransportMethod.LAN)
-        self.window.transport_badge.setText.assert_called_with("Via LAN")
+        self.window.transport_badge.setText.assert_called_with("LAN")
         self.window.set_transfer_transport(app.TransportMethod.ETHERNET)
-        self.window.transport_badge.setText.assert_called_with("Via Ethernet")
+        self.window.transport_badge.setText.assert_called_with("Ethernet")
         self.assertFalse(self.window._network_problem)
 
     def test_sender_progress_shows_speed_and_remaining_time(self):
@@ -634,6 +668,60 @@ class WorkflowTests(unittest.TestCase):
         self.window.reset_workflow.assert_called_once_with(reset_link=False)
         self.window.final_state_label.setText.assert_called_with("✓ Received from Office Laptop")
         self.window.open_folder_button.setVisible.assert_called_with(True)
+
+    def test_session_counts_success_once_per_direction_and_transfer_id(self):
+        self.window.finish_transfer = Mock()
+        self.window._show_final_transfer = Mock()
+        sent = SimpleNamespace(succeeded=True, transfer_id="same", transferred_bytes=7,
+                               total_bytes=100, files=("file",), method=None)
+        self.window.finish_transfer_result(sent)
+        self.window.finish_transfer_result(sent)
+        self.assertEqual(self.window._session_bytes["send"], 7)
+        self.assertEqual(self.window._show_final_transfer.call_count, 1)
+        self.window.receiving = False
+        received = SimpleNamespace(status="completed", transfer_id="same", received_bytes=5,
+                                   total_bytes=99, sender_name="Peer", destination="", files=())
+        self.window.finish_receive(received)
+        self.window.finish_receive(received)
+        self.assertEqual(self.window._session_bytes, {"send": 7, "receive": 5})
+        self.assertEqual(self.window._show_final_transfer.call_count, 2)
+        failed = SimpleNamespace(succeeded=False, cancelled=True, transfer_id="failed",
+                                 transferred_bytes=9, total_bytes=9)
+        self.window.finish_transfer_result(failed)
+        declined = SimpleNamespace(status="declined", transfer_id="declined", received_bytes=3,
+                                   total_bytes=3, sender_name="Peer", destination="", files=())
+        self.window.finish_receive(declined)
+        self.assertEqual(self.window._session_bytes, {"send": 7, "receive": 5})
+
+    def test_idle_restores_counters_after_result_dismissal(self):
+        self.window.workflow_active = False
+        self.window.receiving = False
+        self.window._session_bytes = {"send": 23, "receive": 42}
+        self.window.set_transfer_transport = Mock()
+        self.window.discovery = None
+        self.window._update_network_status = Mock()
+        self.window.clear_completed_transfer()
+        self.window.receive_file_label.setText.assert_called_with("Transfer status")
+        self.window.transfer_context_label.setText.assert_called_with("No active transfers")
+        self.window.receive_summary_label.setText.assert_called_with("Sent 23 B")
+        self.window.receive_rate_label.setText.assert_called_with("Received 42 B")
+        self.window.receive_details.show.assert_called()
+
+    def test_notification_dismissal_deduplication_and_recovery(self):
+        for name in ("notification_area", "notification_label", "notification_icon", "notification_action"):
+            setattr(self.window, name, Mock())
+        self.window._notification_key = None
+        self.window._dismissed_notification = None
+        with patch.object(app, "MaterialIcon"):
+            self.window._set_notification("network", "Check the connection")
+            self.window._set_notification("network", "Check the connection")
+            self.assertEqual(self.window.notification_area.show.call_count, 1)
+            self.window.dismiss_notification()
+            self.window._set_notification("network", "Check the connection")
+            self.assertEqual(self.window.notification_area.show.call_count, 1)
+            self.window._clear_notification()
+            self.window._set_notification("network", "Check the connection")
+            self.assertEqual(self.window.notification_area.show.call_count, 2)
 
     def test_successful_send_keeps_details_without_popup(self):
         with tempfile.TemporaryDirectory() as directory:

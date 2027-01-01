@@ -81,6 +81,7 @@ class ReceiveCompletion:
     elapsed_seconds: float | None = None
     stream_seconds: float | None = None
     method: str | None = None
+    transfer_id: str = ""
 
 
 class _ProgressTracker:
@@ -153,7 +154,8 @@ class InteractionCallbacks:
                  result_finished: Callable[[TransferResult], None] | None = None,
                  route_started: Callable[[TransportMethod], None] | None = None,
                  trust_changed: Callable[[], None] | None = None,
-                 receive_started: Callable[[dict], None] | None = None):
+                 receive_started: Callable[[dict], None] | None = None,
+                 unauthorized_route: Callable[[str], None] | None = None):
         self.accept_transfer = accept_transfer
         self.status = status
         self.progress = progress
@@ -163,6 +165,7 @@ class InteractionCallbacks:
         self.route_started = route_started
         self.trust_changed = trust_changed
         self.receive_started = receive_started
+        self.unauthorized_route = unauthorized_route
 
 
 def _local_address(address: str) -> bool:
@@ -186,6 +189,9 @@ class NetworkManager:
         self._send_lock = threading.Lock()
         self._receive_lock = threading.Lock()
         self._client_slots = threading.BoundedSemaphore(4)
+        self._worker_lock = threading.Lock()
+        self._workers: set[threading.Thread] = set()
+        self._clients: set[socket.socket] = set()
         self._transfer_state_lock = threading.Lock()
         self._send_cancel_event: threading.Event | None = None
         self._receive_cancel_event: threading.Event | None = None
@@ -209,7 +215,24 @@ class NetworkManager:
         self.listener.settimeout(1)
         self.port = self.listener.getsockname()[1]
         logger.info("File listener ready on 0.0.0.0:%d (TLS 1.3)", self.port)
-        threading.Thread(target=self._accept_loop, daemon=True, name="share-listener").start()
+        self._start_worker(self._accept_loop, "share-listener")
+
+    def _start_worker(self, target: Callable[[], None], name: str) -> None:
+        if not hasattr(self, "_worker_lock"):
+            self._worker_lock = threading.Lock()
+        if not hasattr(self, "_workers"):
+            self._workers = set()
+        def run() -> None:
+            try:
+                target()
+            finally:
+                with self._worker_lock:
+                    self._workers.discard(threading.current_thread())
+
+        worker = threading.Thread(target=run, name=name)
+        with self._worker_lock:
+            self._workers.add(worker)
+        worker.start()
 
     def _make_server_context(self) -> ssl.SSLContext:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -483,12 +506,16 @@ class NetworkManager:
             if not self._client_slots.acquire(blocking=False):
                 client.close()
                 continue
-            threading.Thread(target=self._run_client, args=(client, address), daemon=True).start()
+            with self._worker_lock:
+                self._clients.add(client)
+            self._start_worker(lambda: self._run_client(client, address), "share-client")
 
     def _run_client(self, client, address) -> None:
         try:
             self._handle_client(client, address)
         finally:
+            with self._worker_lock:
+                self._clients.discard(client)
             self._client_slots.release()
 
     def _handle_client(self, raw, address) -> None:
@@ -512,6 +539,12 @@ class NetworkManager:
                 expected = sorted({value.remote_address for value in self._authorizations.values()})
             logger.warning("Rejected socket outside an authorized transfer route: %s; expected sources=%s",
                            endpoint, expected)
+            callback = getattr(self.callbacks, "unauthorized_route", None)
+            now = time.monotonic()
+            if (callback and self.running and _local_address(address[0])
+                    and now - getattr(self, "_last_rejected_refresh", float("-inf")) >= 10):
+                self._last_rejected_refresh = now
+                callback(address[0])
             raw.close()
             return
         sock = None
@@ -521,6 +554,9 @@ class NetworkManager:
         try:
             raw.settimeout(CONNECT_TIMEOUT)
             sock = self._server_context.wrap_socket(raw, server_side=True)
+            with self._worker_lock:
+                self._clients.discard(raw)
+                self._clients.add(sock)
             sock.settimeout(CONNECT_TIMEOUT)
             kind, first = recv_frame(sock)
             if kind != "json" or not isinstance(first, dict):
@@ -582,6 +618,8 @@ class NetworkManager:
                 (sock or raw).close()
             except OSError:
                 pass
+            with self._worker_lock:
+                self._clients.discard(sock or raw)
 
     def _receive_outcome(self, offer: dict, status: str, reason: str,
                          method: TransportMethod) -> ReceiveCompletion:
@@ -597,7 +635,7 @@ class NetworkManager:
                                  received_bytes=getattr(self, "_receive_actual_bytes", 0),
                                  elapsed_seconds=now - offer_started if offer_started is not None else None,
                                  stream_seconds=now - stream_started if stream_started is not None else None,
-                                 method=method.value)
+                                 method=method.value, transfer_id=str(offer.get("transfer_id", "")))
 
 
     def send_files(self, peer: DiscoveredPeer, paths: list[Path], *,
@@ -773,9 +811,10 @@ class NetworkManager:
                         stream_seconds=((stream_finished_at or time.monotonic()) - stream_started_at
                                         if stream_started_at is not None else None),
                         method=getattr(getattr(self, "_send_method", None), "value", None),
+                        transfer_id=transfer_id,
                     ))
                 self.callbacks.transfer_finished(succeeded)
-        threading.Thread(target=work, daemon=True).start()
+        self._start_worker(work, "share-sender")
 
     def _receive_files(self, sock, offer: dict,
                        cancel_event: threading.Event | None = None,
@@ -912,15 +951,41 @@ class NetworkManager:
                                  received_bytes=received,
                                  elapsed_seconds=time.monotonic() - self._receive_offer_started_at,
                                  stream_seconds=stream_finished_at - stream_started_at,
-                                 method=method.value)
+                                 method=method.value, transfer_id=offer["transfer_id"])
 
     def close(self) -> None:
+        if not self.running:
+            return
         self.running = False
         self.cancel_active_transfer()
         with self._link_condition:
             self._links.clear()
             self._link_condition.notify_all()
         self.listener.close()
+        with self._worker_lock:
+            clients = list(self._clients)
+        for client in clients:
+            try:
+                client.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            client.close()
+
+    def join(self, timeout: float = 10) -> bool:
+        deadline = time.monotonic() + timeout
+        while True:
+            with self._worker_lock:
+                workers = [worker for worker in self._workers if worker is not threading.current_thread()]
+            if not workers:
+                return True
+            for worker in workers:
+                worker.join(max(0, deadline - time.monotonic()))
+            if time.monotonic() >= deadline:
+                with self._worker_lock:
+                    remaining = [worker.name for worker in self._workers if worker.is_alive()]
+                if remaining:
+                    logger.error("TCP workers still active after shutdown timeout: %s", remaining)
+                return not remaining
 
 
 def _automatic_destination(device_name: str) -> Path:

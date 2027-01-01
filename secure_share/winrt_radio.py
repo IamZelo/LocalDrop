@@ -154,6 +154,7 @@ class PythonWinRTRadio:
         self._scanning = False
         self.connect_task = None
         self.command_tasks = set()
+        self._pending_decisions: set[threading.Event] = set()
         self.token = hashlib.sha256(device_id.encode() + os.urandom(32)).digest()[:8]
 
     @property
@@ -288,6 +289,7 @@ class PythonWinRTRadio:
         self._wifi_direct_in_progress = True
         try:
             decision = threading.Event()
+            self._pending_decisions.add(decision)
             event = {
                 "event": "wifi_direct_connection_request",
                 "name": request.device_information.name or "Nearby device",
@@ -306,6 +308,8 @@ class PythonWinRTRadio:
             self.on_event({"event": "wifi_direct_error", "phase": "wifi_direct_accept",
                            "message": "Incoming Wi-Fi Direct negotiation timed out after 90 seconds"})
         finally:
+            if "decision" in locals():
+                self._pending_decisions.discard(decision)
             request.close()
             self._wifi_direct_in_progress = False
 
@@ -734,6 +738,8 @@ class PythonWinRTRadio:
         if self.stopped:
             return
         self.stopped = True
+        for decision in self._pending_decisions:
+            decision.set()
         for task in list(self.command_tasks):
             task.cancel()
         for owner, event, token in reversed(self.event_tokens):
@@ -755,7 +761,8 @@ class PythonWinRTRadio:
         self.connections.clear()
 
     def close(self) -> None:
-        logger.info("Stopping Python WinRT radio backend")
+        if not self.stopped:
+            logger.info("Stopping Python WinRT radio backend")
         if self.loop and self.stop_event:
             self.stop_event.set()
         self._stop_radios()

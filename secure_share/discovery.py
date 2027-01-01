@@ -205,6 +205,7 @@ class Discovery:
         self.peers: dict[str, dict[str, DiscoveredPeer]] = {}
         self.lock = threading.Lock()
         self.registration_lock = threading.RLock()
+        self._closed = False
         self.generation = 0
         self.changed_interfaces: set[int] = set()
         self.change_reason = "initial"
@@ -441,6 +442,13 @@ class Discovery:
     def close(self) -> None:
         self._stop_monitor.set()
         with self.registration_lock:
+            if getattr(self, "_closed", False):
+                return
+            self._closed = True
             self.browser.cancel()
             # Zeroconf.close() withdraws registered services.
             self.zc.close()
+        if getattr(self, "_monitor", None) is not None and self._monitor is not threading.current_thread():
+            self._monitor.join(5)
+            if self._monitor.is_alive():
+                logger.warning("mDNS network monitor did not stop within 5 seconds")

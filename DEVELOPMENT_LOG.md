@@ -166,3 +166,57 @@ PySide6 layout smoke check using the project environment verified active and
 all four final states at 420 px width, including a long filename and compact
 controls. Two-computer UI validation remains a manual check. No firewall or
 network configuration was changed.
+
+## E02.5 — shutdown reliability and initial availability
+
+- Moved the transport badge into the filename header beside the compact dismiss
+  button. The filename keeps its middle elision and full-text tooltip. Sender
+  and receiver use the same transfer panel and status component.
+- The close path previously stopped timers but did not wait for mDNS cleanup,
+  readiness workers, active TCP clients or the non-daemon WinRT worker. It also
+  had no explicit qasync `aboutToQuit` stop connection. Shutdown now stops new
+  work, cancels pending approval waits and active sockets, waits for worker
+  completion off the Qt thread, closes Zeroconf, joins the radio, closes the
+  store last, and quits the event loop. Cleanup is idempotent. The exact thread
+  responsible for the originally reported console hang was not captured before
+  this fix; these were confirmed lifecycle defects in the old close path.
+  An isolated f3da055 baseline exited at 0, 1, 2 and 5 second close delays on
+  this machine. At 5 seconds, a timed thread dump showed Python waiting for the
+  WinRT worker to finish; it subsequently stopped. The indefinite hang was not
+  reproduced locally, so its exact triggering interleaving remains unknown.
+- The three early rejected sockets with `expected sources=[]` establish that
+  the receiving side had no matching mDNS route authorization at those times.
+  The supplied logs cannot distinguish delayed mDNS, asymmetric discovery or
+  stale advertisements. Rejected local connections now prompt a rate-limited
+  fresh mDNS browse. Failed readiness probes retry within 10 seconds instead
+  of backing off to 30 seconds. Authorization, TLS identity checks and verified
+  online status remain mandatory. DEBUG logs include discovery snapshots and
+  probe retry timing for the next two-computer run.
+- Local offscreen Windows process tests passed for immediate close, close after
+  startup, three consecutive launches, an active readiness probe, an attempted
+  send, a concurrent discovery refresh, an unavailable radio, and simulated
+  no-network adapter state. Each process returned to the console and TCP port
+  43123 could be bound immediately afterward. The send case was cancelled
+  before an offer; completed and midstream two-computer transfers remain untested.
+  Staggered startup and the actual 73-second availability cause still need a
+  two-computer test. Unit suite: 158 tests passed. Syntax compile: passed.
+
+## E02.6 ? compact interface
+
+Reduced header and file area sizes, restored visible device identity, compacted device rows, grouped offline trusted devices behind a disclosure, shortened transport labels, and moved the folder action to the statistics row. Transfer panel height now follows its content. The existing 158 unit tests and compileall pass; an offscreen Windows startup and shutdown smoke test passed. Full visual review across transfer states and Windows scaling levels remains outstanding. Drag-over feedback, responsive folder action placement, and centralized styling remain incomplete.
+
+Follow-up corrections keep offline devices visible below an Offline divider,
+use existing bundled SVG icons, and reserve bottom status space while keeping
+the header readiness indicator in place.
+
+Confirmed and fixed the transient window regression: DeviceRow called
+setVisible(True) on a parentless connection-detail QLabel before attaching its
+nested layout. A real Qt Show-event trace reproduced a standalone label window
+on every row creation. Parenting the label to its row before setting visibility
+eliminates those windows. The earlier tooltip explanation was not the root cause.
+A regression test monitors real Qt window Show events across repeated online,
+candidate and offline row creation. All 161 tests and compileall passed.
+
+## Unified transfer status panel
+
+Kept the transfer panel visible in idle, active and retained-result states. Added in-memory sent and received totals keyed by direction and the existing transfer ID, propagated through internal completion records. Added the default Downloads action and an inline dismissible network, discovery, radio and keychain warning area. Existing automatic and approved receive paths and the completed transfer destination action remain unchanged. Automated validation: 164 tests and compileall passed; an offscreen Windows smoke test exercised idle display, duplicate accounting, result dismissal and notification dismissal. Two-computer transfer and Windows display scaling validation remain manual.

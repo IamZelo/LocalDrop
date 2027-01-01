@@ -93,7 +93,10 @@ class ThreadedWinRTRadio:
             self.on_event({"event": "error", "message": f"Python WinRT radio failed: {exc}"})
         finally:
             if self.backend is not None:
-                self.backend.close()
+                try:
+                    self.backend.close()
+                except Exception:
+                    logger.exception("WinRT radio cleanup failed")
             pending = asyncio.all_tasks(loop)
             for task in pending:
                 task.cancel()
@@ -143,10 +146,19 @@ class ThreadedWinRTRadio:
             return
 
         def stop() -> None:
-            backend.close()
-            loop.stop()
+            try:
+                backend.close()
+            finally:
+                loop.stop()
 
         loop.call_soon_threadsafe(stop)
+
+    def join(self, timeout: float = 10) -> bool:
+        thread = self.thread
+        if thread is None or thread is threading.current_thread():
+            return True
+        thread.join(timeout)
+        return not thread.is_alive()
 
 
 class NativeRadio:
@@ -213,3 +225,7 @@ class NativeRadio:
 
     def close(self) -> None:
         self.backend.close()
+
+    def join(self, timeout: float = 10) -> bool:
+        join = getattr(self.backend, "join", None)
+        return join(timeout) if join else True

@@ -26,6 +26,8 @@ class AuthorizationLifecycleTests(unittest.TestCase):
         manager._receive_cancel_event = None
         manager._send_socket = None
         manager._receive_socket = None
+        manager._worker_lock = threading.Lock()
+        manager._clients = set()
         manager.callbacks = Mock()
         manager._receive_files = Mock(return_value=None)
         manager._server_context = Mock()
@@ -146,6 +148,7 @@ class AuthorizationLifecycleTests(unittest.TestCase):
         raw = self._incoming("169.254.88.88")
         raw.close.assert_called_once()
         self.manager._receive_files.assert_not_called()
+        self.manager.callbacks.unauthorized_route.assert_called_once_with("169.254.88.88")
 
     def test_readiness_probe_is_authorized_without_transfer_approval_or_history(self):
         self._prepare_receiver()

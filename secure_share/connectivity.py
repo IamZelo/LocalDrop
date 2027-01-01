@@ -60,6 +60,7 @@ class TransferResult:
     elapsed_seconds: float | None = None
     stream_seconds: float | None = None
     method: str | None = None
+    transfer_id: str = ""
 
     @property
     def may_fallback(self) -> bool:

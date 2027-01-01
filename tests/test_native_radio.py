@@ -64,6 +64,14 @@ class ThreadedWinRTRadioTests(unittest.TestCase):
         radio.thread.join(2)
         self.assertFalse(radio.thread.is_alive())
 
+    def test_close_immediately_after_start_joins_worker(self) -> None:
+        radio = ThreadedWinRTRadio(FakeBackend, "device", 43123, lambda _event: None)
+        self.assertTrue(radio.start())
+        radio.close()
+        for backend in FakeBackend.instances:
+            backend.allow_close.set()
+        self.assertTrue(radio.join(3))
+
 
 if __name__ == "__main__":
     unittest.main()
