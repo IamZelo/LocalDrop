@@ -89,6 +89,7 @@ class UiBridge(QObject):
     receive_started = Signal(object)
     radio_event = Signal(object)
     discovery_changed = Signal(object)
+    discovery_started = Signal()
     peer_verified = Signal(object)
     trust_changed = Signal()
     radio_loaded = Signal(object)
@@ -438,9 +439,7 @@ class MainWindow(QMainWindow):
         self._session_bytes = {"send": 0, "receive": 0}
         self._counted_transfers: set[tuple[str, str]] = set()
         self._panel_mode = "idle"
-        self._notification_key = None
-        self._dismissed_notification = None
-        self._radio_warning_dismissed = False
+        self._discovery_start_failed = False
         self._receive_info: dict = {}
         self._receive_started_at: float | None = None
         self._final_folder: str | None = None
@@ -510,6 +509,7 @@ class MainWindow(QMainWindow):
                 discovery.close()
             else:
                 self.discovery = discovery
+                self.bridge.discovery_started.emit()
         except Exception as exc:
             logger.exception("LAN discovery failed to start")
             if not self._closing:
@@ -558,12 +558,15 @@ class MainWindow(QMainWindow):
             self.radio_status.setText("Wi-Fi Direct unavailable")
             self.status.setText("Wi-Fi Direct unavailable. LAN and Ethernet remain available.")
             radio.close()
+            self._refresh_application_status()
             return
         if started:
             self.status.setText("Starting Wi-Fi Direct...")
             self.scan_timer.start()
         else:
+            self.radio_status.setText("Wi-Fi Direct unavailable")
             self.status.setText("Wi-Fi Direct unavailable. LAN and Ethernet remain available.")
+        self._refresh_application_status()
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -600,13 +603,10 @@ class MainWindow(QMainWindow):
         heading.addLayout(profile_row)
         header.addLayout(heading)
         header.addStretch()
-        self.receive_status = QLabel()
-        self.receive_status.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.receive_status.setMinimumWidth(0)
-        self.receive_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        header.addWidget(self.receive_status)
+        self.application_status = QLabel()
+        self.application_status.setTextFormat(Qt.RichText)
+        header.addWidget(self.application_status, 0, Qt.AlignRight | Qt.AlignVCenter)
         root.addLayout(header)
-        self.update_receive_status("ready")
 
         selection_header = QHBoxLayout()
         selection_header.addWidget(QLabel("Selected items"))
@@ -649,12 +649,8 @@ class MainWindow(QMainWindow):
         self.device_instruction.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
         device_header.addWidget(self.device_instruction)
         device_header.addStretch()
-        self.radio_status = QLabel("Wi-Fi Direct starting..." if sys.platform == "win32" else "")
-        self.radio_status.setStyleSheet("color: #666")
-        self.radio_status.setMinimumWidth(0)
-        self.radio_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        if sys.platform == "win32":
-            device_header.addWidget(self.radio_status)
+        self.radio_status = QLabel("Wi-Fi Direct starting..." if sys.platform == "win32" else "", central)
+        self.radio_status.hide()
         self.refresh_button = QToolButton()
         self.refresh_base_icon = MaterialIcon("refresh")
         self.refresh_base_icon.set_color(self.palette().color(QPalette.ButtonText))
@@ -784,32 +780,6 @@ class MainWindow(QMainWindow):
         self.status = QLabel("Finding nearby devices...")
         self.status.setWordWrap(True)
         self.status.hide()
-        notice_row = QHBoxLayout()
-        notice_row.setContentsMargins(8, 4, 8, 4)
-        notice_row.setSpacing(6)
-        self.notification_icon = QLabel()
-        notice_row.addWidget(self.notification_icon)
-        self.notification_label = QLabel()
-        self.notification_label.setWordWrap(True)
-        notice_row.addWidget(self.notification_label, 1)
-        self.notification_action = QToolButton()
-        self.notification_action.setText("Network help")
-        self.notification_action.setAutoRaise(True)
-        notice_row.addWidget(self.notification_action)
-        self.notification_dismiss = QToolButton()
-        self.notification_dismiss.setText("×")
-        self.notification_dismiss.setAccessibleName("Dismiss notification")
-        self.notification_dismiss.setToolTip("Dismiss notification")
-        self.notification_dismiss.setAutoRaise(True)
-        notice_row.addWidget(self.notification_dismiss)
-        self.notification_area = QWidget()
-        self.notification_area.setObjectName("transferNotice")
-        self.notification_area.setLayout(notice_row)
-        self.notification_area.setStyleSheet(
-            "QWidget#transferNotice { background: rgba(128, 128, 128, 18); border-radius: 6px; }"
-        )
-        self.notification_area.hide()
-        root.addWidget(self.notification_area)
         self.selection_error = QLabel()
         self.selection_error.setWordWrap(True)
         self.selection_error.setTextFormat(Qt.PlainText)
@@ -817,8 +787,7 @@ class MainWindow(QMainWindow):
         root.addWidget(self.selection_error)
         self.setCentralWidget(central)
         self._show_idle_panel()
-        if self.identity.fallback_storage:
-            self._set_notification("keychain", "System keychain unavailable. Identity keys use local file permissions.")
+        self._refresh_application_status()
 
     def _connect_signals(self) -> None:
         self.bridge.status_changed.connect(self.show_transfer_message)
@@ -831,12 +800,11 @@ class MainWindow(QMainWindow):
         self.bridge.receive_started.connect(self.begin_receive)
         self.bridge.radio_event.connect(self.handle_radio_event)
         self.bridge.discovery_changed.connect(self.handle_discovery)
+        self.bridge.discovery_started.connect(self._refresh_application_status)
         self.bridge.unauthorized_route.connect(self.refresh_after_rejected_route)
         self.bridge.peer_verified.connect(self.handle_peer_verification)
         self.dismiss_button.clicked.connect(self.clear_completed_transfer)
         self.downloads_button.clicked.connect(self.open_downloads)
-        self.notification_dismiss.clicked.connect(self.dismiss_notification)
-        self.notification_action.clicked.connect(self.show_network_setup if sys.platform == "win32" else self.refresh_devices)
         self.open_folder_button.clicked.connect(self.open_final_folder)
         self.bridge.network_setup_result.connect(self.finish_network_setup)
         if sys.platform == "win32":
@@ -1159,8 +1127,7 @@ class MainWindow(QMainWindow):
             self._waiting_warned = False
             needs_help = self._network_problem or report.peer == PeerState.DISCOVERY_UNAVAILABLE
             self.network_setup_button.setToolTip("Network setup needed" if needs_help else "Network help")
-        if not self.workflow_active and not self.receiving:
-            self._update_network_status(bool(self.discovery and self.discovery.transitioning))
+        self._update_network_status(bool(self.discovery and self.discovery.transitioning))
 
     def show_network_setup(self) -> None:
         if self._setup_pending:
@@ -1250,6 +1217,7 @@ class MainWindow(QMainWindow):
             logger.info("LocalDrop firewall setup: %s", message)
         else:
             logger.warning("LocalDrop firewall setup: %s", message)
+        self._refresh_application_status()
 
     def start_refresh_animation(self) -> None:
         if self.refresh_in_progress:
@@ -1312,8 +1280,7 @@ class MainWindow(QMainWindow):
             self.receive_summary_label.hide()
             self.receive_rate_label.hide()
             self.transfer_duration_label.hide()
-        self.update_receive_status("busy" if busy else "ready")
-        self.receive_status.setVisible(not busy)
+        self._refresh_application_status()
 
     def _transfer_context(self) -> str:
         direction = "Receiving from" if self.receiving else "Sending to"
@@ -1324,10 +1291,9 @@ class MainWindow(QMainWindow):
     @Slot(str)
     def show_transfer_message(self, message: str) -> None:
         self.status.setText(message)
-        if message.startswith("LAN discovery unavailable:") and hasattr(self, "notification_area"):
-            self._set_notification("discovery", "Nearby discovery is unavailable. Check your network.")
-        elif message.startswith("Incoming connection failed:"):
-            self._set_notification("incoming", "An incoming connection failed. Ask the sender to retry.")
+        if message.startswith("LAN discovery unavailable:"):
+            self._discovery_start_failed = True
+            self._refresh_application_status()
 
     def _matches_transfer(self, direction: str, transfer_id: str) -> bool:
         if direction == "send":
@@ -1368,21 +1334,45 @@ class MainWindow(QMainWindow):
             else:
                 self._finish_receive_connection("Cancelled")
 
-    def update_receive_status(self, state: str) -> None:
-        if state == "ready":
-            color, text = "#22c55e", "Ready to receive"
-            tooltip = "This device is online and ready to accept an incoming file offer."
-        elif state == "busy":
-            color, text = "#f59e0b", "Transfer in progress"
-            tooltip = "This device is busy and cannot start another transfer right now."
+    @Slot()
+    def _refresh_application_status(self) -> None:
+        radio_status = self.radio_status.text()
+        discovering = self.discovery is None and not self._discovery_start_failed
+        transitioning = self.discovery is not None and self.discovery.transitioning
+        waiting_for_ethernet = self._last_ethernet_state == EthernetState.WAITING_FOR_ADDRESS
+        lan_address_available = self.discovery is not None and bool(self.discovery.info.addresses)
+        radio_starting = radio_status.startswith("Wi-Fi Direct starting")
+        conditions = []
+        if self._network_problem:
+            if self._last_ethernet_state in (EthernetState.IPV4, EthernetState.APIPA) and not self._managed_rules_known:
+                conditions.append("Connection failed. A Windows Firewall rule may be needed.")
+            else:
+                conditions.append("Connection failed. Check your network settings.")
+        if self.discovery is None and self._discovery_start_failed:
+            conditions.append("Nearby discovery is unavailable.")
+        if radio_status == "Wi-Fi Direct unavailable":
+            conditions.append("Wi-Fi Direct is unavailable. LAN sharing may still work.")
+        elif radio_status.startswith(("Scan failed", "Scan unavailable")):
+            conditions.append("Wi-Fi Direct scan failed. The app will retry.")
+        if waiting_for_ethernet and self._waiting_warned:
+            conditions.append("Windows has not assigned an Ethernet IPv4 address.")
+        if (self.discovery is not None and not transitioning and not lan_address_available
+                and not self.radio_ready and not radio_starting and not waiting_for_ethernet):
+            conditions.append("No network address is available.")
+        if self.identity.fallback_storage:
+            conditions.append("System keychain unavailable. Identity keys use local file permissions.")
+
+        if conditions:
+            color, text = "#d97706", "Attention"
+        elif discovering or transitioning or waiting_for_ethernet or (radio_starting and not lan_address_available):
+            color, text = "#3b82f6", "Connecting"
         else:
-            color, text = "#9ca3af", "Receive unavailable"
-            tooltip = "This device is not currently available for incoming transfers."
-        self.receive_status.setText(f"●  {text}")
-        self.receive_status.setStyleSheet(
-            f"color: {color}; font-size: 11px; font-weight: 650; padding: 6px 0;"
-        )
-        self.receive_status.setToolTip(tooltip)
+            color, text = "#22c55e", "Ready"
+        self.application_status.setText(f'<span style="color: {color};">●</span>&nbsp; {text}')
+        self.application_status.setAccessibleName(text)
+        if transitioning:
+            conditions.append("Waiting for the network connection to recover.")
+        self.application_status.setToolTip("<br>".join(conditions))
 
     @Slot(QListWidgetItem)
     def device_clicked(self, item: QListWidgetItem) -> None:
@@ -1587,6 +1577,7 @@ class MainWindow(QMainWindow):
         except RuntimeError as exc:
             self.scan_pending = False
             self.radio_status.setText(f"Scan unavailable: {exc}")
+            self._refresh_application_status()
 
     @Slot(object)
     def handle_radio_event(self, event: dict) -> None:
@@ -1693,6 +1684,7 @@ class MainWindow(QMainWindow):
                 event.get("request_id") or event.get("id") == self.incoming_radio_id
             ):
                 self._finish_receive_connection("Failed", "Sender disconnected before offering files")
+        self._refresh_application_status()
 
     def refresh_nearby_devices(self, *_args) -> None:
         self.devices.clear()
@@ -2031,6 +2023,7 @@ class MainWindow(QMainWindow):
             self._wait_for_lan_route()
 
     def _update_network_status(self, transitioning: bool) -> None:
+        self._refresh_application_status()
         if self.workflow_active or self.receiving:
             return
         network_problem = (getattr(self, "_network_problem", False)
@@ -2054,26 +2047,6 @@ class MainWindow(QMainWindow):
             self.status.setText("No network address available. Check your connection.")
         else:
             self.status.setText("Discovery active. No devices found.")
-        if hasattr(self, "notification_area"):
-            radio_unavailable = self.radio_status.text() == "Wi-Fi Direct unavailable"
-            if not radio_unavailable:
-                self._radio_warning_dismissed = False
-            if network_problem:
-                self._set_notification("network", "Connection failed. Check your network settings.")
-            elif transitioning:
-                self._set_notification("transition", "Waiting for the network connection to recover.")
-            elif self.discovery is None:
-                self._set_notification("discovery", "Nearby discovery is unavailable or starting.")
-            elif radio_unavailable and not self._radio_warning_dismissed:
-                self._set_notification("radio", "Wi-Fi Direct is unavailable. LAN may still work.")
-            elif self.identity.fallback_storage:
-                self._set_notification("keychain", "System keychain unavailable. Identity keys use local file permissions.")
-            elif radio_unavailable and self._radio_warning_dismissed:
-                pass
-            else:
-                self._clear_notification()
-            if getattr(self, "_panel_mode", "idle") == "idle":
-                self.transport_badge.hide()
 
     def handle_wifi_connected(self, event: dict) -> None:
         if ":" in event.get("remote_address", ""):
@@ -2309,37 +2282,6 @@ class MainWindow(QMainWindow):
         self._counted_transfers.add(key)
         self._session_bytes[direction] += max(0, count)
         return True
-
-    def _set_notification(self, key: str, message: str) -> None:
-        if self._notification_key == key or self._dismissed_notification == key:
-            return
-        if self._dismissed_notification != key:
-            self._dismissed_notification = None
-        self._notification_key = key
-        self.notification_label.setText(message)
-        dark_theme = self.palette().color(QPalette.Base).lightness() < 128
-        color = ("#fca5a5" if dark_theme else "#b91c1c") if key == "network" else (
-            "#fbbf24" if dark_theme else "#92400e")
-        icon = MaterialIcon("error" if key == "network" else "warning")
-        self.notification_icon.setPixmap(icon.pixmap(QSize(16, 16), color=QColor(color)))
-        self.notification_action.setText("Network help" if sys.platform == "win32" else "Retry")
-        self.notification_action.setVisible(key not in ("keychain", "incoming"))
-        self.notification_area.show()
-
-    def _clear_notification(self) -> None:
-        self._notification_key = None
-        self._dismissed_notification = None
-        self.notification_area.hide()
-
-    def dismiss_notification(self) -> None:
-        dismissed = self._notification_key
-        if dismissed == "radio":
-            self._radio_warning_dismissed = True
-        self._dismissed_notification = self._notification_key
-        self._notification_key = None
-        self.notification_area.hide()
-        if dismissed == "radio":
-            self._update_network_status(bool(self.discovery and self.discovery.transitioning))
 
     def clear_completed_transfer(self) -> None:
         if self.workflow_active or self.receiving:
@@ -2606,7 +2548,6 @@ class MainWindow(QMainWindow):
         event.ignore()
         self.hide()
         self.bridge.cancel_pending()
-        self.update_receive_status("unavailable")
         self.refresh_animation_timer.stop()
         if self.scan_timer:
             self.scan_timer.stop()

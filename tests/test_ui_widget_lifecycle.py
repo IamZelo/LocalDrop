@@ -244,7 +244,10 @@ class WidgetLifecycleTests(unittest.TestCase):
             window._closing = window.workflow_active = window.receiving = False
             window._receive_info = {}
             window.selected_endpoint = None
-            window._notification_key = window._dismissed_notification = None
+            window.discovery = SimpleNamespace(transitioning=False, info=SimpleNamespace(addresses=[b'local']))
+            window._discovery_start_failed = window._network_problem = window._waiting_warned = False
+            window._last_ethernet_state = None
+            window.radio_ready = True
             window.refresh_in_progress = False
             window.refresh_nearby_devices = lambda: None
             window.bridge = app.UiBridge()
@@ -383,13 +386,16 @@ class WidgetLifecycleTests(unittest.TestCase):
                 window.update_progress(SimpleNamespace(
                     direction='send', transfer_id='send', percent=40, bytes_transferred=2, total_bytes=5,
                     bytes_per_second=5, eta_seconds=1, total_files=1))
-                window._set_notification('network', 'Check your network.')
+                window.radio_status.setText('Wi-Fi Direct unavailable')
+                window._refresh_application_status()
                 application.processEvents()
                 assert window.receive_file_label.text() == '10 items'
                 assert window.progress.isVisible() and window.final_state_label.text() == 'Transferring…'
                 assert window.receive_file_label.y() < window.progress.y() < window.final_state_label.y()
                 assert window.receive_summary_label.y() < window.final_state_label.y()
-                assert window.receive_details.geometry().bottom() < window.notification_area.geometry().top()
+                assert window.application_status.isVisible()
+                assert window.application_status.accessibleName() == 'Attention'
+                assert window.application_status.geometry().bottom() < window.receive_details.geometry().top()
                 assert window.cancel_button.isVisible() and not window.downloads_button.isVisible()
                 status_y = window.final_state_label.y()
                 window.update_progress(SimpleNamespace(

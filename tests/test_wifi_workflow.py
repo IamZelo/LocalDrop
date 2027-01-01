@@ -254,6 +254,15 @@ class WorkflowTests(unittest.TestCase):
         w._last_ranked_routes = {}
         w._verification_pool = Mock()
         w._closing = False
+        w.application_status = Mock()
+        w.discovery = None
+        w._discovery_start_failed = False
+        w._network_problem = False
+        w._last_ethernet_state = None
+        w._waiting_warned = False
+        w._managed_rules_known = False
+        w.identity.fallback_storage = False
+        w.radio_status.text.return_value = ""
         w._waiting_lan = False
         w.bridge = Mock()
         w.receive_details = Mock()
@@ -643,12 +652,16 @@ class WorkflowTests(unittest.TestCase):
         self.window.transfer_duration_label.setText.assert_called_once_with("2s remaining")
         self.window.receive_details.show.assert_called_once_with()
 
-    def test_receive_status_has_ready_and_busy_states(self):
-        self.window.receive_status = Mock()
-        app.MainWindow.update_receive_status(self.window, "ready")
-        self.window.receive_status.setText.assert_called_with("●  Ready to receive")
-        app.MainWindow.update_receive_status(self.window, "busy")
-        self.window.receive_status.setText.assert_called_with("●  Transfer in progress")
+    def test_application_status_follows_discovery_readiness_without_peers(self):
+        w = self.window
+        w._refresh_application_status()
+        w.application_status.setAccessibleName.assert_called_with("Connecting")
+        w.discovery = Mock(transitioning=False)
+        w._refresh_application_status()
+        w.application_status.setAccessibleName.assert_called_with("Ready")
+        w.discovery.transitioning = True
+        w._refresh_application_status()
+        w.application_status.setAccessibleName.assert_called_with("Connecting")
 
     def test_trusted_device_can_be_renamed(self):
         item = Mock()
@@ -764,48 +777,33 @@ class WorkflowTests(unittest.TestCase):
         self.window.receive_rate_label.setText.assert_called_with("↓ Received 42 B")
         self.window.receive_details.show.assert_called()
 
-    def test_notification_dismissal_deduplication_and_recovery(self):
-        for name in ("notification_area", "notification_label", "notification_icon", "notification_action"):
-            setattr(self.window, name, Mock())
-        self.window._notification_key = None
-        self.window._dismissed_notification = None
-        with patch.object(app, "MaterialIcon"):
-            self.window._set_notification("network", "Check the connection")
-            self.window._set_notification("network", "Check the connection")
-            self.assertEqual(self.window.notification_area.show.call_count, 1)
-            self.window.dismiss_notification()
-            self.window._set_notification("network", "Check the connection")
-            self.assertEqual(self.window.notification_area.show.call_count, 1)
-            self.window._clear_notification()
-            self.window._set_notification("network", "Check the connection")
-            self.assertEqual(self.window.notification_area.show.call_count, 2)
-
-    def test_dismissing_wifi_warning_sets_ready_until_radio_recovers(self):
+    def test_status_tooltip_stacks_current_issues_and_allows_recurrence(self):
         w = self.window
-        for name in ("notification_area", "notification_label", "notification_icon", "notification_action"):
-            setattr(w, name, Mock())
-        w.workflow_active = False
-        w.receiving = False
+        w.show_transfer_message("LAN discovery unavailable: Startup failed")
+        w.application_status.setAccessibleName.assert_called_with("Attention")
+        w.application_status.setToolTip.assert_called_with("Nearby discovery is unavailable.")
         w.discovery = Mock(transitioning=False)
-        w.identity.fallback_storage = False
-        w._network_problem = False
-        w._panel_mode = "idle"
-        w._notification_key = None
-        w._dismissed_notification = None
-        w._radio_warning_dismissed = False
+        w.identity.fallback_storage = True
         w.radio_status.text.return_value = "Wi-Fi Direct unavailable"
-        with patch.object(app, "MaterialIcon"):
-            w._update_network_status(False)
-            w.transport_badge.hide.assert_called()
-            w.dismiss_notification()
-            self.assertIsNone(w._notification_key)
-            w._update_network_status(False)
-            self.assertEqual(w.notification_area.show.call_count, 1)
-            w.radio_status.text.return_value = "Wi-Fi Direct ready"
-            w._update_network_status(False)
-            w.radio_status.text.return_value = "Wi-Fi Direct unavailable"
-            w._update_network_status(False)
-            self.assertEqual(w.notification_area.show.call_count, 2)
+        w._refresh_application_status()
+        w.application_status.setAccessibleName.assert_called_with("Attention")
+        w.application_status.setToolTip.assert_called_with(
+            "Wi-Fi Direct is unavailable. LAN sharing may still work.<br>"
+            "System keychain unavailable. Identity keys use local file permissions."
+        )
+        w.radio_status.text.return_value = "Wi-Fi Direct ready"
+        w._refresh_application_status()
+        w.application_status.setToolTip.assert_called_with(
+            "System keychain unavailable. Identity keys use local file permissions."
+        )
+        w.identity.fallback_storage = False
+        w._refresh_application_status()
+        w.application_status.setAccessibleName.assert_called_with("Ready")
+        w.application_status.setToolTip.assert_called_with("")
+        w.radio_status.text.return_value = "Wi-Fi Direct unavailable"
+        w._refresh_application_status()
+        w.application_status.setAccessibleName.assert_called_with("Attention")
+        w.application_status.setToolTip.assert_called_with("Wi-Fi Direct is unavailable. LAN sharing may still work.")
 
     def test_successful_send_keeps_details_without_popup(self):
         with tempfile.TemporaryDirectory() as directory:
