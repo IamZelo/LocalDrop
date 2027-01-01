@@ -58,6 +58,61 @@ Use the same E02 build on both computers. These steps have **not** been run as p
 
 Run `python -m unittest discover -s tests -v` and `python -m compileall -q secure_share tests` before the manual checks. Windows Network Discovery, SMB and ping responses are not prerequisites.
 
+## E02.3: verified availability and transfer results
+
+An mDNS announcement creates a route candidate, not an online device. A peer
+appears in the available LAN list only after a short TCP/TLS connection to its
+advertised listener proves that the selected local interface works and the
+server certificate matches the advertised or previously trusted public key.
+The client sends a 32-character random nonce in a `readiness_probe` control
+frame and requires the matching `readiness_ack`. This operation is supported by
+peers advertising `readiness_probe_v1`; older peers stay hidden until updated.
+The receiver still checks route authorization before TLS. A probe creates no
+file offer, approval dialog, or transfer history entry, and it can run while a
+file transfer is active. Each check opens one short-lived TLS connection and
+two small control frames. At most two checks run concurrently, using up to two
+candidate routes per peer, a two-second timeout per route, a 45-second refresh
+interval, a 60-second cache lifetime, and bounded retry backoff.
+
+Network changes immediately invalidate affected verified routes and discard
+results from previous discovery generations. Unaffected interfaces remain
+usable. Windows physical link, operational state, IPv4 assignment, routes,
+gateway, address duplicate-detection state, and address lifetime contribute to
+readiness. A meaningful change has a three-second stabilization window,
+configurable with `LOCALDROP_NETWORK_STABILIZE_SECONDS` (0.5–10 seconds).
+Before sending, LocalDrop repeats the identity-checked probe on the selected
+route. If the route disappears before offer approval, the pending request waits
+up to 35 seconds for a fresh verified route and can be cancelled. Accepted
+transfers are never automatically restarted. A stale address that Windows
+continues to report as ready can remain visible until the next check; preflight
+prevents sending an offer on that route. Wi-Fi Direct scan results appear as
+separate **Connect** candidates because a usable endpoint exists only after
+explicit session negotiation; they are never marked Online by the scan alone.
+
+Transfers end in the inline status panel without completion popups. It retains
+the last result until dismissed or the next transfer starts, including file
+count/name, peer, direction, confirmed transport, actual bytes, final progress,
+measured average streaming speed and elapsed duration, outcome, and integrity
+verification on success. Failed, cancelled, and declined transfers keep their
+actual progress and reason. A completed receive offers **Open folder**.
+
+To check E02.3 on two Windows computers while both apps remain open:
+
+1. Connect through a router, wait for both peers to appear, and transfer in
+   both directions. Confirm **LAN** and retained results with no completion
+   popup.
+2. Disconnect the router and connect direct Ethernet. Confirm affected peers
+   disappear during DHCP/APIPA transition, then reappear after verification.
+   Send immediately and confirm **Ethernet** on both ends.
+3. Repeat rapid disconnect/reconnect, restore the router, and transfer again.
+   Confirm an unaffected Wi-Fi peer stays available during Ethernet changes.
+4. Decline, cancel, and fail an offer, then start another transfer without
+   dismissing the prior result. Check final progress, reason, bytes, duration,
+   speed, and receiver **Open folder** on success.
+
+This host cannot establish the two-computer cable, router, or Wi-Fi Direct
+scenarios alone. Keep firewall settings unchanged for this regression check.
+
 ## E02.2: network transition recovery
 
 The discovery monitor watches connected interfaces, IPv4 assignments, and the

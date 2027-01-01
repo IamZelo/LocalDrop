@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+import os
 import socket
 import sys
 import threading
@@ -17,11 +18,18 @@ from .identity import unb64
 from .protocol import SERVICE_TYPE
 
 DISCOVERY_VERSION = 1
-LAN_CAPABILITY = frozenset({"lan"})
+LAN_CAPABILITY = frozenset({"lan", "readiness_probe_v1"})
 # Zeroconf host records commonly use a 120-second TTL.  Expiring observations
 # sooner can remove a healthy peer before the browser receives its refresh.
 STALE_AFTER = 180.0
 logger = logging.getLogger("secure_share.discovery")
+
+
+def stabilization_seconds() -> float:
+    try:
+        return min(10.0, max(0.5, float(os.environ.get("LOCALDROP_NETWORK_STABILIZE_SECONDS", "3"))))
+    except ValueError:
+        return 3.0
 
 
 def _default_route_source() -> str | None:
@@ -198,6 +206,8 @@ class Discovery:
         self.lock = threading.Lock()
         self.registration_lock = threading.RLock()
         self.generation = 0
+        self.changed_interfaces: set[int] = set()
+        self.change_reason = "initial"
         self._stop_monitor = threading.Event()
         self.zc = Zeroconf(ip_version=IPVersion.V4Only)
         self.instance = f"LocalSecureShare-{device_id[:10]}.{SERVICE_TYPE}"
@@ -219,7 +229,7 @@ class Discovery:
     def network_signature() -> tuple:
         states = adapter_states()
         return (tuple(sorted((state.interface_index, state.interface_type, state.connected,
-                              state.physical, state.addresses) for state in states
+                              state.physical, state.addresses, state.address_metadata) for state in states
                              if state.physical or state.addresses)),
                 tuple(_ipv4_addresses()), _default_route_source())
 
@@ -248,6 +258,7 @@ class Discovery:
         if signature == self._network_signature:
             if getattr(self, "transitioning", False):
                 self.transitioning = False
+                self.listener.generation = self.generation
                 if getattr(self, "info", None) is not None:
                     try:
                         self.refresh_registration()
@@ -255,15 +266,34 @@ class Discovery:
                         logger.debug("Address advertisement restore deferred", exc_info=True)
                 with self.lock:
                     snapshot = self._snapshot()
+                self.change_reason = "restored"
                 self.on_change(snapshot)
                 logger.info("Network configuration restored; discovery remains active")
             self._pending_signature = None
             return False
         if signature != self._pending_signature:
             self._pending_signature, self._pending_since = signature, current
+            self.generation += 1
             new_transition = not getattr(self, "transitioning", False)
             if new_transition:
                 self._transition_started = current
+                self.changed_interfaces = set()
+            previous_interfaces = {
+                item[0]: item for item in self._network_signature[0]
+                if isinstance(item, tuple) and item and isinstance(item[0], int)
+            } if self._network_signature and isinstance(self._network_signature[0], tuple) else {}
+            current_interfaces = {
+                item[0]: item for item in signature[0]
+                if isinstance(item, tuple) and item and isinstance(item[0], int)
+            } if signature and isinstance(signature[0], tuple) else {}
+            self.changed_interfaces.update(index for index in previous_interfaces.keys() | current_interfaces.keys()
+                                           if previous_interfaces.get(index) != current_interfaces.get(index))
+            if len(signature) > 2 and len(self._network_signature) > 2 and signature[2] != self._network_signature[2]:
+                sources = {signature[2], self._network_signature[2]}
+                self.changed_interfaces.update(
+                    item[0] for item in (*previous_interfaces.values(), *current_interfaces.values())
+                    if any(address in sources for address, _prefix in item[4])
+                )
             self.transitioning = True
             if new_transition:
                 logger.info("Network configuration changed; waiting for addresses to settle")
@@ -276,8 +306,8 @@ class Discovery:
                 except OSError:
                     logger.debug("Address advertisement update deferred until discovery restart",
                                  exc_info=True)
-            if new_transition:
-                self.on_change([])
+            self.change_reason = "transition"
+            self.on_change([])
             return False
         states = adapter_states()
         waiting = (any(state.physical and state.connected and state.interface_type == 6
@@ -287,7 +317,7 @@ class Discovery:
             return False
         if waiting:
             logger.warning("Ethernet address still unavailable after 20 seconds; refreshing other interfaces")
-        if current - self._pending_since < 2:
+        if current - self._pending_since < stabilization_seconds():
             return False
         with self.registration_lock:
             if self._stop_monitor.is_set():
@@ -296,7 +326,6 @@ class Discovery:
             logger.debug("Network configuration settled=%s", signature)
             self.browser.cancel()
             self.zc.close()
-            self.generation += 1
             with self.lock:
                 self.peers.clear()
             self.zc = Zeroconf(ip_version=IPVersion.V4Only)
@@ -307,6 +336,7 @@ class Discovery:
             self._network_signature = signature
             self._pending_signature = None
             self.transitioning = False
+        self.change_reason = "restart"
         self.on_change([])
         logger.info("Discovery refreshed")
         return True
@@ -353,8 +383,9 @@ class Discovery:
             self.peers[name] = {peer.host: peer for peer in peers}
             snapshot = self._snapshot()
         if not previous or set(previous) != {peer.host for peer in peers}:
-            logger.info("Discovered peer %s endpoints=%s", peers[0].display_name,
-                        [peer.host for peer in peers])
+            logger.debug("Discovered candidate %s endpoints=%s", peers[0].display_name,
+                         [peer.host for peer in peers])
+        self.change_reason = "updated"
         self.on_change(snapshot)
 
     def _remove(self, name: str, generation: int | None = None) -> None:
@@ -365,6 +396,7 @@ class Discovery:
             snapshot = self._snapshot()
         if removed:
             logger.info("Peer advertisement removed: %s", name)
+        self.change_reason = "removed"
         self.on_change(snapshot)
 
     def refresh_registration(self) -> None:
@@ -403,6 +435,7 @@ class Discovery:
                     del self.peers[name]
             snapshot = self._snapshot() if changed else None
         if snapshot is not None:
+            self.change_reason = "pruned"
             self.on_change(snapshot)
 
     def close(self) -> None:

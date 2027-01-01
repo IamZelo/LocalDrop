@@ -170,6 +170,27 @@ class NetworkTransferTests(unittest.TestCase):
                 self.manager._connect(self.peer, expected)
         self.manager.callbacks.route_started.assert_not_called()
 
+    def test_readiness_probe_checks_nonce_without_transfer_callbacks(self):
+        self.peer.public_key = "key"
+        nonce = "a" * 32
+        with patch.object(network.uuid, "uuid4", return_value=Mock(hex=nonce)), patch.object(
+            network, "send_control") as send_control, patch.object(
+            network, "recv_frame", return_value=("json", {"type": "readiness_ack", "nonce": nonce})
+        ):
+            self.assertTrue(self.manager.verify_route(self.peer))
+        self.manager._connect.assert_called_once_with(self.peer, "key", timeout=2.0,
+                                                      local_address=None, readiness=True)
+        send_control.assert_called_once_with(self.sock, {"type": "readiness_probe", "nonce": nonce})
+        self.manager.callbacks.accept_transfer.assert_not_called()
+        self.manager.store.record_transfer.assert_not_called()
+
+    def test_readiness_identity_mismatch_stays_unavailable(self):
+        self.peer.public_key = "key"
+        self.manager._connect.side_effect = network.NetworkError("identity changed")
+        self.assertFalse(self.manager.verify_route(self.peer))
+        self.manager.callbacks.route_started.assert_not_called()
+        self.manager.store.record_transfer.assert_not_called()
+
     def test_incoming_route_reports_transport(self):
         manager = object.__new__(network.NetworkManager)
         manager.running = True
@@ -244,6 +265,22 @@ class NetworkTransferTests(unittest.TestCase):
         active.shutdown.assert_called_once_with(network.socket.SHUT_RDWR)
         active.close.assert_called_once_with()
 
+    def test_network_transition_interrupts_only_unaccepted_send(self):
+        active = Mock()
+        event = threading.Event()
+        self.manager._send_cancel_event = event
+        self.manager._send_socket = active
+        self.manager._send_accepted = False
+        self.assertTrue(self.manager.interrupt_unaccepted_send())
+        self.assertTrue(event.is_set())
+        active.close.assert_called_once()
+        event.clear()
+        active.reset_mock()
+        self.manager._send_accepted = True
+        self.assertFalse(self.manager.interrupt_unaccepted_send())
+        self.assertFalse(event.is_set())
+        active.close.assert_not_called()
+
     def test_cancel_receive_keeps_verified_files_and_removes_partial(self):
         cancel_event = threading.Event()
         with tempfile.TemporaryDirectory() as directory:
@@ -310,7 +347,9 @@ class NetworkTransferTests(unittest.TestCase):
 
             self.assertEqual((destination / "example.txt").read_bytes(), payload)
 
-        self.assertEqual(completion, network.ReceiveCompletion(
-            "Sender", 1, len(payload), str(destination)
-        ))
+        self.assertEqual((completion.sender_name, completion.file_count,
+                          completion.total_bytes, completion.destination),
+                         ("Sender", 1, len(payload), str(destination)))
+        self.assertEqual(completion.received_bytes, len(payload))
+        self.assertEqual(completion.status, "completed")
         self.manager.callbacks.accept_transfer.assert_not_called()

@@ -98,3 +98,37 @@ three labels. The current Windows Python 3.14.5 host passed 130 unittest tests,
 `missing_modules()` returned an empty list. Python 3.12 and two-computer
 physical acceptance remain to be checked on the separate PC. No physical
 transfer or firewall change was performed in this development pass.
+
+## E02.3 — verified peer availability and persistent transfer results
+
+- Confirmed that mDNS discovery previously populated the normal device list
+  directly. A stale DHCP endpoint could therefore appear Online before the
+  listener or route worked. Candidate discovery and verified LAN availability
+  are now separate. A capability-advertised nonce probe uses the existing
+  authorized TLS listener and public-key check, without a file offer, approval,
+  or history write. The listener accepts probes independently of the active
+  file receive lock and limits concurrent clients.
+- Discovery increments a generation at the start of a meaningful network
+  transition; changed interfaces lose verified availability immediately.
+  Stale callbacks and probe results cannot restore it. Connected physical
+  interfaces require a preferred, unexpired IPv4 address where Windows DAD
+  metadata is available. Route and gateway changes reset the configurable
+  stabilization timer. Fresh probes are bounded and cached briefly; sending
+  always performs an additional route and identity preflight. An unaccepted
+  send interrupted by a network change waits for recovery, while accepted
+  transfers continue normally. Wi-Fi Direct scans appear as Connect candidates
+  rather than online peers until a session is negotiated.
+- Removed send/receive completion dialogs. The existing panel retains the last
+  outcome with measured bytes, time, average speed, actual transport, progress,
+  file and peer details, and integrity status. Declined, cancelled, and failed
+  results remain inline. Results do not retain network workers or handles.
+- Added regression coverage for mDNS-only discovery, stale generations,
+  verification and identity failure, pending send recovery/cancellation,
+  affected and unaffected interfaces, probe isolation from approval, fallback
+  preflight, authorization, and persistent transfer presentation.
+
+Automated validation on this Windows Python 3.14 host: 152 unittest tests
+passed with `python -m unittest discover -s tests -v`, and
+`python -m compileall -q secure_share tests` passed. Two-computer physical
+acceptance and Python 3.12 validation remain pending on the separate PC. No
+firewall configuration was changed.

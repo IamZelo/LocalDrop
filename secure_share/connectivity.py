@@ -54,6 +54,12 @@ class TransferResult:
     attempt_id: str = ""
     transport: Transport | None = None
     cancelled: bool = False
+    files: tuple[str, ...] = ()
+    total_bytes: int = 0
+    transferred_bytes: int = 0
+    elapsed_seconds: float | None = None
+    stream_seconds: float | None = None
+    method: str | None = None
 
     @property
     def may_fallback(self) -> bool:

@@ -93,6 +93,13 @@ class AdapterState:
     connected: bool
     physical: bool
     addresses: tuple[tuple[str, int], ...]
+    # IPv4 DAD state and whether Windows still reports a valid lifetime.
+    address_metadata: tuple[tuple[str, int, bool], ...] = ()
+
+
+def address_ready(dad_state: int, valid_lifetime: int) -> bool:
+    """Only Windows preferred, valid IPv4 addresses can seed new routes."""
+    return dad_state == 4 and valid_lifetime > 0
 
 
 class _MibIfRow2Prefix(ctypes.Structure):
@@ -158,6 +165,7 @@ def adapter_states() -> list[AdapterState]:
         while adapter:
             item = adapter.contents
             addresses = []
+            address_metadata = []
             unicast = item.first_unicast
             while unicast:
                 entry = unicast.contents
@@ -167,12 +175,16 @@ def adapter_states() -> list[AdapterState]:
                         address = socket.inet_ntoa(raw[4:8])
                         value = ipaddress.IPv4Address(address)
                         if not value.is_unspecified and not value.is_loopback and (value.is_private or value.is_link_local):
-                            addresses.append((address, int(entry.prefix_length)))
+                            preferred = address_ready(entry.dad_state, entry.valid_lifetime)
+                            address_metadata.append((address, int(entry.dad_state), entry.valid_lifetime > 0))
+                            if preferred:
+                                addresses.append((address, int(entry.prefix_length)))
                 unicast = entry.next
             states.append(AdapterState(item.friendly_name or item.description or "Adapter",
                                        int(item.interface_index), int(item.if_type),
                                        item.oper_status == IF_OPER_STATUS_UP,
-                                       _is_physical_adapter(int(item.interface_index)), tuple(addresses)))
+                                       _is_physical_adapter(int(item.interface_index)), tuple(addresses),
+                                       tuple(address_metadata)))
             adapter = item.next
         return states
     logger.warning("GetAdaptersAddresses buffer kept growing")

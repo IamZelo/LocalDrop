@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import os
 import sys
@@ -10,8 +11,8 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QSize, QStandardPaths, Qt, QTimer, Signal, Slot
-from PySide6.QtGui import QColor, QCloseEvent, QDragEnterEvent, QDropEvent, QIcon, QPalette, QTransform
+from PySide6.QtCore import QObject, QSize, QStandardPaths, Qt, QTimer, QUrl, Signal, Slot
+from PySide6.QtGui import QColor, QCloseEvent, QDesktopServices, QDragEnterEvent, QDropEvent, QIcon, QPalette, QTransform
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -76,9 +77,10 @@ class UiBridge(QObject):
     transfer_finished = Signal(bool)
     transfer_result = Signal(object)
     receive_finished = Signal(object)
-    receive_started = Signal()
+    receive_started = Signal(object)
     radio_event = Signal(object)
     discovery_changed = Signal(object)
+    peer_verified = Signal(object)
     transport_changed = Signal(object)
     trust_changed = Signal()
     radio_loaded = Signal(object)
@@ -288,6 +290,14 @@ class MainWindow(QMainWindow):
         self.network = NetworkManager(self.identity, self.store, callbacks)
         self.radio_peers: dict[str, dict] = {}
         self.lan_peers: dict[str, DiscoveredPeer] = {}
+        self.candidate_peers: dict[str, DiscoveredPeer] = {}
+        self._availability_generation = 0
+        self._verified_routes: dict[str, dict[tuple[str, int], tuple[DiscoveredPeer, float]]] = {}
+        self._verification_pending: set[tuple[int, str]] = set()
+        self._verification_retry_at: dict[str, float] = {}
+        self._verification_failures: dict[str, int] = {}
+        self._availability_grace_until = 0.0
+        self._verification_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="peer-readiness")
         self.radio_ready = False
         self.receiving = False
         self.incoming_radio_id = None
@@ -297,9 +307,16 @@ class MainWindow(QMainWindow):
         self.send_started = False
         self.send_started_at: float | None = None
         self.paths: list[Path] = []
+        self._last_progress = None
+        self._receive_info: dict = {}
+        self._receive_started_at: float | None = None
+        self._final_folder: str | None = None
         self.workflow_active = False
         self._waiting_lan = False
         self._waiting_lan_deadline = 0.0
+        self._preflight_pending = False
+        self._active_lan_route: DiscoveredPeer | None = None
+        self._network_retry_pending = False
         self.pending_radio_id: str | None = None
         self.pending_peer: DiscoveredPeer | None = None
         self.scan_pending = False
@@ -348,8 +365,8 @@ class MainWindow(QMainWindow):
                 self.identity.device_id, self.identity.display_name,
                 self.network.port, self.identity.public_b64,
                 self._emit_discovery_change,
-                frozenset({"lan", "wifi_direct"}) if sys.platform == "win32"
-                else frozenset({"lan"}),
+                frozenset({"lan", "wifi_direct", "readiness_probe_v1"}) if sys.platform == "win32"
+                else frozenset({"lan", "readiness_probe_v1"}),
             )
             if self._closing:
                 discovery.close()
@@ -362,7 +379,13 @@ class MainWindow(QMainWindow):
 
     def _emit_discovery_change(self, peers: list[DiscoveredPeer]) -> None:
         if not self._closing:
-            self.bridge.discovery_changed.emit(peers)
+            discovery = self.discovery
+            self.bridge.discovery_changed.emit({"peers": peers,
+                                                "generation": discovery.generation if discovery else 0,
+                                                "transitioning": discovery.transitioning if discovery else False,
+                                                "reason": discovery.change_reason if discovery else "updated",
+                                                "changed_interfaces": set(discovery.changed_interfaces)
+                                                if discovery else set()})
 
     def _load_radio(self) -> None:
         try:
@@ -491,9 +514,20 @@ class MainWindow(QMainWindow):
         self.receive_summary_label.setStyleSheet("color: #6b7280; font-size: 11px;")
         self.receive_rate_label = QLabel()
         self.receive_rate_label.setStyleSheet("color: #6b7280; font-size: 11px;")
+        self.final_state_label = QLabel()
+        self.final_state_label.setStyleSheet("font-weight: 650;")
         details_layout.addWidget(self.receive_file_label)
         details_layout.addWidget(self.receive_summary_label)
         details_layout.addWidget(self.receive_rate_label)
+        details_layout.addWidget(self.final_state_label)
+        final_actions = QHBoxLayout()
+        self.open_folder_button = QPushButton("Open folder")
+        self.open_folder_button.hide()
+        final_actions.addWidget(self.open_folder_button)
+        self.dismiss_button = QPushButton("Dismiss")
+        self.dismiss_button.hide()
+        final_actions.addWidget(self.dismiss_button)
+        details_layout.addLayout(final_actions)
         self.receive_details.setStyleSheet(
             "QWidget { border: 1px solid rgba(128, 128, 128, 70); "
             "border-radius: 8px; background: rgba(128, 128, 128, 18); }"
@@ -525,6 +559,9 @@ class MainWindow(QMainWindow):
         self.bridge.receive_started.connect(self.begin_receive)
         self.bridge.radio_event.connect(self.handle_radio_event)
         self.bridge.discovery_changed.connect(self.handle_discovery)
+        self.bridge.peer_verified.connect(self.handle_peer_verification)
+        self.dismiss_button.clicked.connect(self.clear_completed_transfer)
+        self.open_folder_button.clicked.connect(self.open_final_folder)
         self.bridge.transport_changed.connect(self.set_transfer_transport)
         self.bridge.network_setup_result.connect(self.finish_network_setup)
         if sys.platform == "win32":
@@ -872,9 +909,9 @@ class MainWindow(QMainWindow):
             return
         self.cancel_button.setEnabled(False)
         self.status.setText("Canceling transfer…")
-        if getattr(self, "_waiting_lan", False):
-            self.reset_workflow()
-            self.status.setText("Transfer canceled.")
+        if getattr(self, "_waiting_lan", False) or getattr(self, "_preflight_pending", False):
+            self._preflight_pending = False
+            self._finish_waiting_transfer("Cancelled", "Network wait cancelled")
             return
         network_active = self.network.cancel_active_transfer()
         if not network_active:
@@ -909,6 +946,7 @@ class MainWindow(QMainWindow):
             if not peer:
                 self.status.setText("Device no longer available. Waiting for a fresh LAN announcement.")
                 return
+            self.reset_transfer_details()
             self.send_started_at = time.monotonic()
             self.workflow_active, self.send_started = True, True
             self.set_transfer_transport(None)
@@ -922,8 +960,7 @@ class MainWindow(QMainWindow):
             self.set_busy(True)
             self.progress.setRange(0, 0)
             if routes:
-                self.status.setText(f"Connecting to {peer.display_name}...")
-                self._send_lan_route(routes[0])
+                self._start_transfer_preflight(routes[0])
             elif not self._try_wifi_direct_fallback():
                 self._wait_for_lan_route()
             return
@@ -931,6 +968,7 @@ class MainWindow(QMainWindow):
         if not peer:
             self.status.setText("Device no longer available. Waiting for a fresh scan.")
             return
+        self.reset_transfer_details()
         self.send_started_at = time.monotonic()
         self.attempt_id = uuid.uuid4().hex
         self.set_transfer_transport(None)
@@ -951,10 +989,32 @@ class MainWindow(QMainWindow):
             self.reset_workflow()
 
     def _send_lan_route(self, peer: DiscoveredPeer) -> None:
+        self._active_lan_route = peer
         if self.selected_endpoint is not None:
             self.selected_endpoint.setdefault("lan_attempted", set()).add((peer.host, peer.port))
         self.network.send_files(peer, list(self.paths), expected_public_key=peer.public_key,
                                 local_address=peer.local_interface)
+
+    def _start_transfer_preflight(self, route: DiscoveredPeer) -> None:
+        self._preflight_pending = True
+        self._active_lan_route = route
+        self.status.setText("Checking device availability...")
+        generation = self._availability_generation
+        attempt_id = self.attempt_id
+        self._verification_pool.submit(self._verify_transfer_route, generation, attempt_id, route)
+
+    def _verify_transfer_route(self, generation: int, attempt_id: str,
+                               route: DiscoveredPeer) -> None:
+        try:
+            success = self.network.verify_route(route)
+        except Exception as exc:
+            logger.warning("Transfer readiness check failed unexpectedly: %s", exc)
+            logger.debug("Transfer readiness details", exc_info=True)
+            success = False
+        if not self._closing:
+            self.bridge.peer_verified.emit({"preflight": True, "generation": generation,
+                                            "attempt_id": attempt_id, "route": route,
+                                            "verified": success})
 
     def _try_wifi_direct_fallback(self) -> bool:
         if not (self.selected_endpoint and self.radio and self.radio_ready
@@ -977,8 +1037,11 @@ class MainWindow(QMainWindow):
         self.status.setText("LAN unavailable; trying Wi-Fi Direct...")
         return True
 
-    def _current_lan_routes(self, device_id: str) -> list[DiscoveredPeer]:
+    def _candidate_lan_routes(self, device_id: str) -> list[DiscoveredPeer]:
         observed = self.discovery.routes_for(device_id) if self.discovery else []
+        if not observed and time.monotonic() < getattr(self, "_availability_grace_until", 0):
+            observed = [route for route, _checked in
+                        getattr(self, "_verified_routes", {}).get(device_id, {}).values()]
         if not observed and not self.discovery:
             peer = self.lan_peers.get(device_id)
             observed = [peer] if peer else []
@@ -988,6 +1051,22 @@ class MainWindow(QMainWindow):
         logger.debug("Current LAN routes device=%s endpoints=%s", device_id,
                      [(route.host, route.local_interface, route.interface_index) for route in routes])
         return routes[:4]
+
+    def _current_lan_routes(self, device_id: str) -> list[DiscoveredPeer]:
+        if (self.discovery and isinstance(getattr(self.discovery, "generation", None), int)
+                and self._availability_generation != self.discovery.generation):
+            return []
+        routes = self._candidate_lan_routes(device_id)
+        verified = getattr(self, "_verified_routes", None)
+        if verified is None:  # isolated workflow tests initialize only the transfer path
+            return routes
+        now = time.monotonic()
+        approved = verified.get(device_id, {})
+        return [route for route in routes if (route.host, route.port) in approved
+                and now - approved[(route.host, route.port)][1] <= 60
+                and route.public_key == approved[(route.host, route.port)][0].public_key
+                and route.local_interface == approved[(route.host, route.port)][0].local_interface
+                and route.interface_index == approved[(route.host, route.port)][0].interface_index]
 
     def _wait_for_lan_route(self) -> None:
         self._waiting_lan = True
@@ -1000,17 +1079,17 @@ class MainWindow(QMainWindow):
         else:
             message = "Finding device..."
         self.status.setText(message)
+        if hasattr(self, "_verification_pool"):
+            self._schedule_peer_verifications()
 
     def retry_waiting_transfer(self) -> None:
         if not getattr(self, "_waiting_lan", False) or not self.workflow_active or not self.selected_endpoint:
             return
         if time.monotonic() >= self._waiting_lan_deadline:
-            self.status.setText("Network is still unavailable. Check the cable and IPv4 address, then retry.")
-            self.finish_transfer(False)
+            self._finish_waiting_transfer("Failed", "Network did not become ready; check the cable and IPv4 address")
             return
         if len(self.selected_endpoint.get("lan_attempted", set())) >= 4:
-            self.status.setText("No available LAN route after four attempts.")
-            self.finish_transfer(False)
+            self._finish_waiting_transfer("Failed", "No available LAN route after four attempts")
             return
         routes = self._current_lan_routes(self.selected_endpoint["device_id"])
         attempted = self.selected_endpoint.get("lan_attempted", set())
@@ -1021,7 +1100,19 @@ class MainWindow(QMainWindow):
         self.selected_endpoint["lan_routes"] = routes
         self.selected_endpoint["lan_route_index"] = 0
         self.status.setText("Connecting...")
-        self._send_lan_route(routes[0])
+        self._start_transfer_preflight(routes[0])
+
+    def _finish_waiting_transfer(self, state: str, reason: str) -> None:
+        files = tuple(path.name for path in self.paths if isinstance(path, Path))
+        total = sum(path.stat().st_size for path in self.paths if isinstance(path, Path) and path.exists())
+        elapsed = (time.monotonic() - self.send_started_at
+                   if self.send_started_at is not None else None)
+        self._show_final_transfer(direction="send", state=state,
+                                  peer_name=(self.selected_endpoint or {}).get("name", "nearby device"),
+                                  files=files, total_bytes=total, transferred_bytes=0,
+                                  elapsed_seconds=elapsed, stream_seconds=None,
+                                  method=None, reason=reason)
+        self.finish_transfer(False)
 
     def scan_radios(self) -> None:
         if not self.radio or not self.radio_ready or self.scan_pending or self.workflow_active or self.receiving:
@@ -1138,20 +1229,19 @@ class MainWindow(QMainWindow):
         for device_id, peer in getattr(self, "lan_peers", {}).items():
             online[device_id] = {
                 "device_id": device_id, "name": peer.display_name,
-                "detail": ("Finding device (network changing)" if
-                           getattr(getattr(self, "discovery", None), "transitioning", False) is True
-                           else "Same network (LAN)"), "target": f"lan:{device_id}",
+                "detail": "Same network (LAN)", "target": f"lan:{device_id}",
             }
             lan_ids.add(device_id)
-        for radio_id, peer in sorted(self.radio_peers.items(), key=lambda entry: entry[1].get("name", "")):
-            if peer.get("device_id") in lan_ids:
-                continue
-            device_id = peer.get("device_id")
-            if device_id:
-                online[device_id] = {
-                    "device_id": device_id, "name": peer.get("name") or "Nearby computer",
-                    "detail": "Nearby connection (Wi-Fi Direct)", "target": radio_id,
-                }
+        radio_candidates = [
+            {"device_id": peer["device_id"],
+             "name": (trusted_by_id.get(peer["device_id"], {}).get("alias")
+                      or peer.get("name") or "Nearby computer"),
+             "detail": "Wi-Fi Direct connection available to try", "target": radio_id,
+             "online": False, "candidate": True,
+             "trusted": peer["device_id"] in trusted_by_id}
+            for radio_id, peer in sorted(self.radio_peers.items(), key=lambda entry: entry[1].get("name", ""))
+            if peer.get("device_id") and peer["device_id"] not in lan_ids
+        ]
 
         trusted_rows = []
         new_rows = []
@@ -1162,7 +1252,8 @@ class MainWindow(QMainWindow):
                    "online": True, "trusted": trusted is not None}
             (trusted_rows if row["trusted"] else new_rows).append(row)
         for device_id, peer in trusted_by_id.items():
-            if device_id not in online:
+            if device_id not in online and not any(
+                    row["device_id"] == device_id for row in radio_candidates):
                 trusted_rows.append({
                     "device_id": device_id, "name": peer["name"], "detail": "Last seen previously",
                     "target": None, "online": False, "trusted": True,
@@ -1181,6 +1272,11 @@ class MainWindow(QMainWindow):
                 self._add_device_row(row, files_ready)
         else:
             self._add_empty_device_row("No new devices online")
+
+        if radio_candidates:
+            self._add_device_section("Wi-Fi Direct candidates")
+            for row in radio_candidates:
+                self._add_device_row(row, files_ready)
 
     def _add_device_section(self, title: str) -> None:
         item = QListWidgetItem()
@@ -1203,14 +1299,15 @@ class MainWindow(QMainWindow):
         item.setData(DEVICE_TRUSTED_ROLE, row["trusted"])
         item.setData(DEVICE_ONLINE_ROLE, online)
         item.setData(DEVICE_ID_ROLE, row["device_id"])
-        if not online:
+        if not online and not row.get("candidate"):
             item.setFlags(item.flags() & ~Qt.ItemIsEnabled)
             item.setToolTip("This trusted device is currently offline")
         elif not files_ready:
             item.setFlags(item.flags() & ~Qt.ItemIsSelectable)
             item.setToolTip("Add one or more files before selecting a device")
-        widget = DeviceRow(row["name"], row["detail"], "Online" if online else "Offline",
-                           muted=not online)
+        widget = DeviceRow(row["name"], row["detail"],
+                           "Connect" if row.get("candidate") else "Online" if online else "Offline",
+                           muted=not online and not row.get("candidate"))
         item.setSizeHint(widget.sizeHint())
         self.devices.addItem(item)
         self.devices.setItemWidget(item, widget)
@@ -1218,9 +1315,11 @@ class MainWindow(QMainWindow):
     def prune_nearby_devices(self) -> None:
         if self.discovery:
             self.discovery.prune()
-            routes = [route for peer in self.lan_peers.values()
-                      for route in self.discovery.routes_for(peer.device_id)]
-            self.network.sync_lan_routes(rank_lan_routes(routes))
+            routes = [route for peer in self.candidate_peers.values()
+                      for route in self._candidate_lan_routes(peer.device_id)]
+            self.network.sync_lan_routes(routes)
+        self._expire_verified_peers()
+        self._schedule_peer_verifications()
         self.retry_waiting_transfer()
         if self.workflow_active or self.receiving:
             return
@@ -1229,10 +1328,51 @@ class MainWindow(QMainWindow):
         self.refresh_nearby_devices()
 
     @Slot(object)
-    def handle_discovery(self, peers: list[DiscoveredPeer]) -> None:
-        transitioning = self.discovery is not None and getattr(self.discovery, "transitioning", False) is True
-        if not (transitioning and not peers):
-            self.lan_peers = {peer.device_id: peer for peer in peers}
+    def handle_discovery(self, event) -> None:
+        if isinstance(event, dict):
+            peers = event["peers"]
+            generation = event["generation"]
+            transitioning = event["transitioning"]
+            reason = event.get("reason", "updated")
+            changed_interfaces = event.get("changed_interfaces", set())
+            current = getattr(self.discovery, "generation", generation)
+            if isinstance(current, int) and generation != current:
+                logger.debug("Discarded stale discovery callback generation=%s current=%s",
+                             generation, current)
+                return
+        else:
+            peers = event
+            generation = self._availability_generation
+            transitioning = self.discovery is not None and getattr(self.discovery, "transitioning", False) is True
+            reason = "transition" if transitioning else "updated"
+            changed_interfaces = set()
+        if generation != self._availability_generation:
+            self._availability_generation = generation
+            self._availability_grace_until = time.monotonic() + 30
+            self._verification_pending.clear()
+            active_route = getattr(self, "_active_lan_route", None)
+            route_affected = (active_route is not None and
+                              (active_route.interface_index in changed_interfaces or
+                               not rank_lan_routes([active_route])))
+            if (route_affected and self.workflow_active and self.selected_endpoint
+                    and self.selected_endpoint.get("route") == "lan"):
+                if getattr(self, "_preflight_pending", False):
+                    self._preflight_pending = False
+                    self._wait_for_lan_route()
+                elif self.network.interrupt_unaccepted_send():
+                    self._network_retry_pending = True
+                    self.selected_endpoint["lan_attempted"] = set()
+                    self.status.setText("Waiting for network recovery...")
+            for device_id, verified in list(self._verified_routes.items()):
+                for endpoint, (route, _checked) in list(verified.items()):
+                    if route.interface_index in changed_interfaces or not rank_lan_routes([route]):
+                        del verified[endpoint]
+                        logger.debug("Peer verification invalidated device=%s endpoint=%s generation=%s",
+                                     device_id, endpoint, generation)
+                if not verified:
+                    del self._verified_routes[device_id]
+        if peers or reason not in ("transition", "restart"):
+            self.candidate_peers = {peer.device_id: peer for peer in peers}
         routes = []
         for peer in peers:
             self.store.observe_peer(peer.device_id, ",".join(sorted(peer.capabilities)))
@@ -1245,8 +1385,165 @@ class MainWindow(QMainWindow):
                                  for address, _prefix in state.addresses}
             self.network.invalidate_changed_lan_routes(current_addresses)
         self.network.sync_lan_routes(routes)
-        self.refresh_nearby_devices()
+        self._expire_verified_peers()
+        self._schedule_peer_verifications()
+        self._update_network_status(transitioning)
         self.retry_waiting_transfer()
+
+    def _expire_verified_peers(self) -> None:
+        now = time.monotonic()
+        for device_id, verified in list(self._verified_routes.items()):
+            for endpoint, (route, checked) in list(verified.items()):
+                if (now - checked > 60 or device_id not in self.candidate_peers
+                        or self.candidate_peers[device_id].public_key != route.public_key):
+                    del verified[endpoint]
+            if not verified:
+                del self._verified_routes[device_id]
+        visible = {device_id: peer for device_id, peer in self.candidate_peers.items()
+                   if self._verified_routes.get(device_id)}
+        for device_id in set(self.lan_peers) - set(visible):
+            logger.info("Peer %s unavailable", self.lan_peers[device_id].display_name)
+        for device_id in set(visible) - set(self.lan_peers):
+            logger.info("Peer %s available", visible[device_id].display_name)
+        if visible != self.lan_peers:
+            self.lan_peers = visible
+            self.refresh_nearby_devices()
+
+    def _schedule_peer_verifications(self) -> None:
+        if (self._closing or self.receiving or not self.discovery
+                or (self.workflow_active and not self._waiting_lan)):
+            return
+        if getattr(self.discovery, "transitioning", False):
+            return
+        if (isinstance(getattr(self.discovery, "generation", None), int)
+                and self.discovery.generation != self._availability_generation):
+            return
+        now = time.monotonic()
+        for device_id, peer in self.candidate_peers.items():
+            if len(self._verification_pending) >= 4:
+                break
+            if "readiness_probe_v1" not in peer.capabilities:
+                logger.debug("Peer lacks readiness probe capability device=%s", device_id)
+                continue
+            key = (self._availability_generation, device_id)
+            if key in self._verification_pending or now < self._verification_retry_at.get(device_id, 0):
+                continue
+            if any(now - checked < 45 for _route, checked in self._verified_routes.get(device_id, {}).values()):
+                continue
+            routes = self._candidate_lan_routes(device_id)[:2]
+            if not routes:
+                continue
+            self._verification_pending.add(key)
+            try:
+                self._verification_pool.submit(self._verify_peer_routes,
+                                               self._availability_generation, device_id, routes)
+            except RuntimeError:
+                self._verification_pending.discard(key)
+
+    def _verify_peer_routes(self, generation: int, device_id: str,
+                            routes: list[DiscoveredPeer]) -> None:
+        try:
+            for route in routes:
+                if self._closing or generation != self._availability_generation:
+                    break
+                logger.debug("Readiness probe device=%s remote=%s generation=%d",
+                             device_id, route.host, generation)
+                try:
+                    verified = self.network.verify_route(route)
+                except Exception as exc:
+                    logger.warning("Readiness worker failed device=%s: %s", device_id, exc)
+                    logger.debug("Readiness worker failure details", exc_info=True)
+                    verified = False
+                if not self._closing:
+                    self.bridge.peer_verified.emit({"generation": generation, "device_id": device_id,
+                                                    "route": route, "verified": verified})
+        finally:
+            if not self._closing:
+                self.bridge.peer_verified.emit({"generation": generation, "device_id": device_id,
+                                                "done": True})
+
+    @Slot(object)
+    def handle_peer_verification(self, event: dict) -> None:
+        if event.get("preflight"):
+            self._finish_transfer_preflight(event)
+            return
+        generation, device_id = event["generation"], event["device_id"]
+        if generation != self._availability_generation:
+            logger.debug("Discarded stale readiness result device=%s generation=%s", device_id, generation)
+            return
+        if (self.discovery and isinstance(getattr(self.discovery, "generation", None), int)
+                and generation != self.discovery.generation):
+            logger.debug("Discarded readiness result after network changed device=%s generation=%s",
+                         device_id, generation)
+            return
+        if event.get("done"):
+            self._verification_pending.discard((generation, device_id))
+            if not self._verified_routes.get(device_id):
+                failures = self._verification_failures.get(device_id, 0) + 1
+                self._verification_failures[device_id] = failures
+                self._verification_retry_at[device_id] = time.monotonic() + min(30, 5 * 2 ** (failures - 1))
+            return
+        route = event["route"]
+        if not event["verified"] or device_id not in self.candidate_peers:
+            return
+        if getattr(self.discovery, "transitioning", False):
+            return
+        current = self._candidate_lan_routes(device_id)
+        if not any(candidate.host == route.host and candidate.port == route.port
+                   and candidate.public_key == route.public_key
+                   and candidate.local_interface == route.local_interface
+                   and candidate.interface_index == route.interface_index for candidate in current):
+            logger.debug("Discarded stale route verification device=%s remote=%s", device_id, route.host)
+            return
+        self._verified_routes.setdefault(device_id, {})[(route.host, route.port)] = (route, time.monotonic())
+        self._verification_failures.pop(device_id, None)
+        self._verification_retry_at.pop(device_id, None)
+        self._expire_verified_peers()
+        self._update_network_status(False)
+        self.retry_waiting_transfer()
+
+    def _finish_transfer_preflight(self, event: dict) -> None:
+        if not self._preflight_pending or event["attempt_id"] != self.attempt_id:
+            return
+        self._preflight_pending = False
+        route = event["route"]
+        current_generation = getattr(self.discovery, "generation", self._availability_generation)
+        fresh_generation = (event["generation"] == self._availability_generation
+                            and event["generation"] == current_generation)
+        current_routes = self._candidate_lan_routes(route.device_id) if fresh_generation else []
+        fresh_route = any(candidate.host == route.host and candidate.port == route.port
+                          and candidate.public_key == route.public_key
+                          and candidate.local_interface == route.local_interface
+                          and candidate.interface_index == route.interface_index
+                          for candidate in current_routes)
+        if event["verified"] and fresh_route:
+            self._verified_routes.setdefault(route.device_id, {})[(route.host, route.port)] = (
+                route, time.monotonic())
+            self._waiting_lan = False
+            self.status.setText("Connecting...")
+            self._send_lan_route(route)
+            return
+        self._verified_routes.get(route.device_id, {}).pop((route.host, route.port), None)
+        self._expire_verified_peers()
+        routes = self._current_lan_routes(route.device_id) if fresh_generation else []
+        if routes:
+            self._start_transfer_preflight(routes[0])
+        elif not self._try_wifi_direct_fallback():
+            self._wait_for_lan_route()
+
+    def _update_network_status(self, transitioning: bool) -> None:
+        if self.workflow_active or self.receiving or self.receive_details.isVisible():
+            return
+        if transitioning:
+            self.status.setText("Waiting for network address..." if any(
+                state.physical and state.connected and state.interface_type == 6 and not state.addresses
+                for state in adapter_states()) else "Connecting to network...")
+        elif self.lan_peers:
+            self.status.setText("Nearby devices available.")
+        elif self.candidate_peers:
+            self.status.setText("Finding nearby devices...")
+        else:
+            self.status.setText("No devices available.")
 
     def handle_wifi_connected(self, event: dict) -> None:
         if ":" in event.get("remote_address", ""):
@@ -1324,8 +1621,10 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def update_progress(self, progress) -> None:
+        self._last_progress = progress
+        displayed_percent = min(progress.percent, 99)
         self.progress.setRange(0, 100)
-        self.progress.setValue(progress.percent)
+        self.progress.setValue(displayed_percent)
         verb = "Receiving" if progress.direction == "receive" else "Sending"
         self.receive_file_label.setText(
             f"{verb} {progress.current_file}  ·  File {progress.file_index} of {progress.total_files}"
@@ -1333,7 +1632,7 @@ class MainWindow(QMainWindow):
         self.receive_summary_label.setText(
             f"{progress.files_completed} of {progress.total_files} files complete  ·  "
             f"{_readable_size(progress.bytes_transferred)} of {_readable_size(progress.total_bytes)}  ·  "
-            f"{progress.percent}%"
+            f"{displayed_percent}%"
         )
         speed = (_readable_size(progress.bytes_per_second) + "/s"
                  if progress.bytes_per_second > 0 else "Calculating speed…")
@@ -1341,15 +1640,72 @@ class MainWindow(QMainWindow):
         self.receive_details.show()
 
     def reset_transfer_details(self) -> None:
+        self._last_progress = None
+        self._final_folder = None
         self.receive_file_label.clear()
         self.receive_summary_label.clear()
         self.receive_rate_label.clear()
+        self.final_state_label.clear()
+        self.dismiss_button.hide()
+        self.open_folder_button.hide()
         self.receive_details.hide()
 
-    @Slot()
-    def begin_receive(self) -> None:
+    def clear_completed_transfer(self) -> None:
+        if self.workflow_active or self.receiving:
+            return
+        self.reset_transfer_details()
+        self.set_transfer_transport(None)
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self._update_network_status(bool(self.discovery and self.discovery.transitioning))
+
+    def open_final_folder(self) -> None:
+        if self._final_folder:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(self._final_folder))
+
+    def _show_final_transfer(self, *, direction: str, state: str, peer_name: str,
+                             files: tuple[str, ...], total_bytes: int, transferred_bytes: int,
+                             elapsed_seconds: float | None, stream_seconds: float | None,
+                             method: str | None, reason: str = "", destination: str = "") -> None:
+        if method in {item.value for item in TransportMethod}:
+            self.set_transfer_transport(method)
+        if total_bytes:
+            percent = min(100, int(transferred_bytes * 100 / total_bytes))
+        else:
+            percent = 100 if state == "Completed" else 0
+        if state != "Completed":
+            percent = min(percent, 99)
+        self.progress.setRange(0, 100)
+        self.progress.setValue(percent)
+        file_word = "file" if len(files) == 1 else "files"
+        name = files[0] if len(files) == 1 else f"{len(files)} {file_word}"
+        verb = "Sent" if direction == "send" else "Received"
+        relation = "to" if direction == "send" else "from"
+        self.receive_file_label.setText(f"{verb} {name} {relation} {peer_name}")
+        self.receive_summary_label.setText(
+            f"{_readable_size(transferred_bytes)} of {_readable_size(total_bytes)} transferred  ·  {percent}%"
+        )
+        speed = (_readable_size(transferred_bytes / stream_seconds) + "/s"
+                 if stream_seconds and stream_seconds > 0 else "unavailable")
+        duration = _readable_elapsed(elapsed_seconds) if elapsed_seconds is not None else "unavailable"
+        self.receive_rate_label.setText(f"Average {speed}  ·  Duration {duration}")
+        integrity = " · Integrity verified" if state == "Completed" else ""
+        self.final_state_label.setText(f"{state}{integrity}" + (f" · {reason}" if reason else ""))
+        self._final_folder = destination or None
+        self.open_folder_button.setVisible(bool(destination and direction == "receive"))
+        self.dismiss_button.show()
+        self.receive_details.show()
+        self.status.setText(f"{state}: {name} {relation} {peer_name}" +
+                            (f" · {reason}" if reason else ""))
+
+    @Slot(object)
+    def begin_receive(self, offer_info=None) -> None:
         if self.workflow_active:
             return
+        self.reset_transfer_details()
+        self.set_transfer_transport(None)
+        self._receive_info = offer_info or {}
+        self._receive_started_at = time.monotonic()
         self.receiving = True
         self.set_busy(True)
 
@@ -1358,10 +1714,21 @@ class MainWindow(QMainWindow):
         if self.receiving:
             self.reset_workflow(reset_link=False)
         if completion is not None:
-            file_word = "file" if completion.file_count == 1 else "files"
-            self.status.setText(
-                f"Received {completion.file_count} {file_word} from {completion.sender_name}. "
-                f"Saved to {completion.destination}."
+            snapshot = self._last_progress if getattr(self._last_progress, "direction", None) == "receive" else None
+            state = getattr(completion, "status", "completed").title()
+            files = tuple(getattr(completion, "files", ()) or self._receive_info.get("files", ()))
+            total = getattr(completion, "total_bytes", self._receive_info.get("total_bytes", 0))
+            transferred = (getattr(completion, "received_bytes", 0) or
+                           getattr(snapshot, "bytes_transferred", 0))
+            elapsed = getattr(completion, "elapsed_seconds", None)
+            if elapsed is None and self._receive_started_at is not None:
+                elapsed = time.monotonic() - self._receive_started_at
+            self._show_final_transfer(
+                direction="receive", state=state, peer_name=completion.sender_name,
+                files=files, total_bytes=total, transferred_bytes=transferred,
+                elapsed_seconds=elapsed, stream_seconds=getattr(completion, "stream_seconds", None),
+                method=getattr(completion, "method", None), reason=getattr(completion, "reason", ""),
+                destination=getattr(completion, "destination", ""),
             )
 
     @Slot(bool)
@@ -1373,25 +1740,30 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def finish_transfer_result(self, result) -> None:
+        if getattr(self, "_network_retry_pending", False) and getattr(result, "cancelled", False):
+            self._network_retry_pending = False
+            self._wait_for_lan_route()
+            return
         if result.succeeded:
             recipient = (self.selected_endpoint or {}).get("name", "nearby device")
-            file_count = len(self.paths)
-            total_size = sum(path.stat().st_size for path in self.paths)
-            elapsed = (time.monotonic() - self.send_started_at
-                       if self.send_started_at is not None else 0.0)
-            if file_count == 1:
-                summary = f"{self.paths[0].name} ({_readable_size(total_size)})"
-            else:
-                summary = f"{file_count} files ({_readable_size(total_size)})"
-            QMessageBox.information(
-                self,
-                "Files sent",
-                f"{summary} sent to {recipient} in {_readable_elapsed(elapsed)}.",
+            total = getattr(result, "total_bytes", None)
+            if total is None:
+                total = sum(path.stat().st_size for path in self.paths if isinstance(path, Path))
+            files = tuple(getattr(result, "files", ()) or (path.name for path in self.paths))
+            elapsed = getattr(result, "elapsed_seconds", None)
+            if elapsed is None and getattr(self, "send_started_at", None) is not None:
+                elapsed = time.monotonic() - self.send_started_at
+            self._show_final_transfer(
+                direction="send", state="Completed", peer_name=recipient,
+                files=files, total_bytes=total,
+                transferred_bytes=getattr(result, "transferred_bytes", total),
+                elapsed_seconds=elapsed, stream_seconds=getattr(result, "stream_seconds", None),
+                method=getattr(result, "method", None),
             )
             self.finish_transfer(True)
             return
         if getattr(result, "cancelled", False):
-            self.status.setText("Transfer canceled.")
+            self._show_sender_failure(result, "Cancelled")
             self.finish_transfer(False)
             return
         if (getattr(result, "may_fallback", False) and self.selected_endpoint
@@ -1411,7 +1783,7 @@ class MainWindow(QMainWindow):
                 self.selected_endpoint["lan_route_index"] = next_index
                 logger.debug("LAN endpoint failed before offer; next=%s", routes[next_index].host)
                 self.status.setText("LAN endpoint unavailable; trying another address...")
-                self._send_lan_route(routes[next_index])
+                self._start_transfer_preflight(routes[next_index])
                 return
         if getattr(result, "may_fallback", False) and self._try_wifi_direct_fallback():
             return
@@ -1429,10 +1801,32 @@ class MainWindow(QMainWindow):
             if hasattr(self, "network_setup_button"):
                 self.network_setup_button.setText("Network setup needed")
             self.status.setText("Could not reach this device on the LAN. Check the cable, IPv4 address, and network route.")
+        phase = getattr(getattr(result, "phase", None), "value", getattr(result, "phase", ""))
+        declined = phase == "receiver_approval" and "declin" in str(getattr(result, "message", "")).lower()
+        self._show_sender_failure(result, "Declined" if declined else "Failed")
         self.finish_transfer(False)
+
+    def _show_sender_failure(self, result, state: str) -> None:
+        files = tuple(getattr(result, "files", ()) or
+                      (path.name for path in self.paths if isinstance(path, Path)))
+        total = getattr(result, "total_bytes", 0)
+        transferred = getattr(result, "transferred_bytes", 0)
+        elapsed = getattr(result, "elapsed_seconds", None)
+        if elapsed is None and getattr(self, "send_started_at", None) is not None:
+            elapsed = time.monotonic() - self.send_started_at
+        self._show_final_transfer(
+            direction="send", state=state,
+            peer_name=(self.selected_endpoint or {}).get("name", "nearby device"),
+            files=files, total_bytes=total, transferred_bytes=transferred,
+            elapsed_seconds=elapsed, stream_seconds=getattr(result, "stream_seconds", None),
+            method=getattr(result, "method", None), reason=getattr(result, "message", ""),
+        )
 
     def reset_workflow(self, reset_link: bool = True) -> None:
         self._waiting_lan = False
+        self._preflight_pending = False
+        self._network_retry_pending = False
+        self._active_lan_route = None
         if self.scan_timer:
             self.scan_timer.stop()
         self.scan_pending = False
@@ -1446,10 +1840,6 @@ class MainWindow(QMainWindow):
         self.selected_endpoint = None
         self.send_started = False
         self.send_started_at = None
-        self.set_transfer_transport(None)
-        self.progress.setRange(0, 100)
-        self.progress.setValue(0)
-        self.reset_transfer_details()
         self.set_busy(False)
         if reset_link:
             self.network.clear_links()
@@ -1464,6 +1854,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._closing = True
+        self._verification_pool.shutdown(wait=False, cancel_futures=True)
         self.update_receive_status("unavailable")
         self.refresh_animation_timer.stop()
         if self.scan_timer:

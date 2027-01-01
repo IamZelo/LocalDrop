@@ -8,6 +8,12 @@ from secure_share import ethernet
 
 
 class EthernetTests(unittest.TestCase):
+    def test_tentative_duplicate_and_expired_addresses_are_not_ready(self):
+        self.assertFalse(ethernet.address_ready(1, 3600))
+        self.assertFalse(ethernet.address_ready(2, 3600))
+        self.assertFalse(ethernet.address_ready(3, 3600))
+        self.assertFalse(ethernet.address_ready(4, 0))
+        self.assertTrue(ethernet.address_ready(4, 3600))
     def test_windows_hardware_flags_reject_virtual_and_endpoint_interfaces(self):
         class FakeIfEntry:
             argtypes = None
@@ -59,6 +65,8 @@ class EthernetTests(unittest.TestCase):
         unicast.address.pointer = ctypes.addressof(raw)
         unicast.address.length = len(raw)
         unicast.prefix_length = 16
+        unicast.dad_state = 4
+        unicast.valid_lifetime = 3600
         adapter = ethernet._AdapterAddress()
         adapter.interface_index = 12
         adapter.if_type = ethernet.IF_TYPE_ETHERNET_CSMACD

@@ -1,5 +1,6 @@
 import base64
 import logging
+import time
 import tempfile
 import unittest
 from pathlib import Path
@@ -27,7 +28,11 @@ class WorkflowTests(unittest.TestCase):
         self.window.discovery = Mock()
         self.window.discovery.transitioning = True
         peer = Mock(device_id="peer")
+        peer.public_key = "key"
         self.window.lan_peers = {"peer": peer}
+        self.window.candidate_peers = {"peer": peer}
+        route = Mock(public_key="key")
+        self.window._verified_routes = {"peer": {("192.168.1.22", 43123): (route, time.monotonic())}}
         with patch.object(app, "adapter_states", return_value=[]):
             self.window.handle_discovery([])
         self.assertEqual(self.window.lan_peers, {"peer": peer})
@@ -40,15 +45,140 @@ class WorkflowTests(unittest.TestCase):
         route = Mock()
         self.window.discovery.routes_for.return_value = [route]
         self.window.lan_peers = {"peer": peer}
-        with patch.object(app, "rank_lan_routes", side_effect=lambda routes: routes):
-            self.window.prune_nearby_devices()
+        self.window.candidate_peers = {"peer": peer}
+        self.window._candidate_lan_routes = Mock(return_value=[route])
+        self.window.prune_nearby_devices()
         self.window.discovery.prune.assert_called_once_with()
         self.window.network.sync_lan_routes.assert_called_once_with([route])
+
+    def _availability_peer(self):
+        peer = app.DiscoveredPeer("service", "169.254.52.43", 43123, "peer", "Peer", "key")
+        peer.local_interface = "169.254.37.44"
+        peer.interface_index = 3
+        peer.capabilities = frozenset({"lan", "readiness_probe_v1"})
+        self.window.discovery = Mock(generation=0, transitioning=False)
+        self.window.discovery.routes_for.return_value = [peer]
+        self.window.store.rank_endpoints.side_effect = lambda _id, endpoints: endpoints
+        self.window.workflow_active = False
+        return peer
+
+    def test_mdns_candidate_stays_hidden_until_verified(self):
+        peer = self._availability_peer()
+        with patch.object(app, "rank_lan_routes", side_effect=lambda routes: routes):
+            self.window.handle_discovery({"peers": [peer], "generation": 0,
+                                          "transitioning": False, "reason": "updated"})
+        self.assertIn("peer", self.window.candidate_peers)
+        self.assertEqual(self.window.lan_peers, {})
+        self.window._verification_pool.submit.assert_called_once()
+        self.window.network.sync_lan_routes.assert_called_once_with([peer])
+
+    def test_successful_verification_publishes_peer_and_failure_does_not(self):
+        peer = self._availability_peer()
+        self.window.candidate_peers = {"peer": peer}
+        with patch.object(app, "rank_lan_routes", side_effect=lambda routes: routes):
+            self.window.handle_peer_verification({"generation": 0, "device_id": "peer",
+                                                  "route": peer, "verified": False})
+            self.assertEqual(self.window.lan_peers, {})
+            self.window.handle_peer_verification({"generation": 0, "device_id": "peer",
+                                                  "route": peer, "verified": True})
+        self.assertEqual(self.window.lan_peers, {"peer": peer})
+        self.window.refresh_nearby_devices.assert_called_once()
+
+    def test_old_discovery_and_probe_results_cannot_restore_availability(self):
+        peer = self._availability_peer()
+        self.window.discovery.generation = 1
+        with patch.object(app, "rank_lan_routes", side_effect=lambda routes: routes):
+            self.window.handle_discovery({"peers": [peer], "generation": 0,
+                                          "transitioning": False, "reason": "updated"})
+            self.window.handle_peer_verification({"generation": 0, "device_id": "peer",
+                                                  "route": peer, "verified": True})
+        self.assertEqual(self.window.candidate_peers, {})
+        self.assertEqual(self.window.lan_peers, {})
+
+    def test_network_change_hides_affected_peer_but_keeps_other_interface(self):
+        peer = self._availability_peer()
+        wifi = app.DiscoveredPeer("service", "192.168.1.22", 43123, "wifi", "Wi-Fi Peer", "key2")
+        wifi.local_interface = "192.168.1.19"
+        wifi.interface_index = 8
+        now = time.monotonic()
+        self.window.candidate_peers = {"peer": peer, "wifi": wifi}
+        self.window.lan_peers = dict(self.window.candidate_peers)
+        self.window._verified_routes = {
+            "peer": {(peer.host, peer.port): (peer, now)},
+            "wifi": {(wifi.host, wifi.port): (wifi, now)},
+        }
+        self.window.discovery.generation = 1
+        self.window.discovery.transitioning = True
+        with patch.object(app, "rank_lan_routes", side_effect=lambda routes: routes), patch.object(
+            app, "adapter_states", return_value=[]
+        ):
+            self.window.handle_discovery({"peers": [], "generation": 1,
+                                          "transitioning": True, "reason": "transition",
+                                          "changed_interfaces": {3}})
+        self.assertEqual(set(self.window.lan_peers), {"wifi"})
+        self.assertNotIn("peer", self.window._verified_routes)
+
+    def test_failed_transfer_preflight_hides_peer_and_waits(self):
+        peer = self._availability_peer()
+        self.window.workflow_active = True
+        self.window.candidate_peers = {"peer": peer}
+        self.window.lan_peers = {"peer": peer}
+        self.window._verified_routes = {"peer": {(peer.host, peer.port): (peer, time.monotonic())}}
+        self.window.selected_endpoint = {"route": "lan", "device_id": "peer", "name": "Peer",
+                                         "supports_wifi_direct": False, "lan_attempted": set()}
+        self.window._preflight_pending = True
+        self.window._candidate_lan_routes = Mock(return_value=[peer])
+        self.window.handle_peer_verification({"preflight": True, "generation": 0,
+                                              "attempt_id": self.window.attempt_id,
+                                              "route": peer, "verified": False})
+        self.window.network.send_files.assert_not_called()
+        self.assertEqual(self.window.lan_peers, {})
+        self.assertTrue(self.window._waiting_lan)
+
+    def test_cancelled_preflight_result_cannot_start_transfer(self):
+        peer = self._availability_peer()
+        self.window.workflow_active = True
+        self.window._preflight_pending = True
+        self.window._show_final_transfer = Mock()
+        self.window.finish_transfer = Mock()
+        self.window.cancel_button = Mock()
+        self.window.cancel_transfer()
+        self.window.handle_peer_verification({"preflight": True, "generation": 0,
+                                              "attempt_id": self.window.attempt_id,
+                                              "route": peer, "verified": True})
+        self.window.network.send_files.assert_not_called()
+        self.window.finish_transfer.assert_called_once_with(False)
+
+    def test_affected_network_change_waits_after_unaccepted_send(self):
+        peer = self._availability_peer()
+        self.window.workflow_active = True
+        self.window.selected_endpoint = {"route": "lan", "device_id": "peer", "name": "Peer",
+                                         "lan_attempted": {(peer.host, peer.port)}}
+        self.window._active_lan_route = peer
+        self.window._preflight_pending = False
+        self.window.network.interrupt_unaccepted_send.return_value = True
+        self.window.discovery.generation = 1
+        self.window.discovery.transitioning = True
+        self.window._show_final_transfer = Mock()
+        with patch.object(app, "rank_lan_routes", return_value=[]), patch.object(
+            app, "adapter_states", return_value=[]
+        ):
+            self.window.handle_discovery({"peers": [], "generation": 1,
+                                          "transitioning": True, "reason": "transition",
+                                          "changed_interfaces": {3}})
+        self.assertTrue(self.window._network_retry_pending)
+        self.window.network.interrupt_unaccepted_send.assert_called_once()
+        self.window.finish_transfer_result(SimpleNamespace(succeeded=False, cancelled=True))
+        self.assertTrue(self.window._waiting_lan)
+        self.window._show_final_transfer.assert_not_called()
+        self.assertEqual(self.window.selected_endpoint["lan_attempted"], set())
 
     def setUp(self):
         self.window = object.__new__(app.MainWindow)
         w = self.window
-        for name in ("network", "store", "status", "progress", "radio", "scan_timer", "radio_status", "identity"):
+        for name in ("network", "store", "status", "progress", "radio", "scan_timer", "radio_status", "identity",
+                     "receive_file_label", "receive_summary_label", "receive_rate_label", "final_state_label",
+                     "dismiss_button", "open_folder_button", "transport_badge"):
             setattr(w, name, Mock())
         w.store.peer.return_value = None
         w.identity.device_id = "self"
@@ -57,11 +187,30 @@ class WorkflowTests(unittest.TestCase):
         w.incoming_radio_id = "endpoint"
         w.receive_offer_active = False
         w.send_started = False
+        w.send_started_at = None
+        w._receive_started_at = None
+        w._receive_info = {}
+        w._last_progress = None
+        w._final_folder = None
         w.attempt_id = "attempt"
         w.pending_radio_id = "endpoint"
         w.pending_peer = None
         w.paths = ["file"]
         w.radio_peers = {}
+        w.candidate_peers = {}
+        w.lan_peers = {}
+        w._availability_generation = 0
+        w._availability_grace_until = 0.0
+        w._verified_routes = {}
+        w._verification_pending = set()
+        w._verification_retry_at = {}
+        w._verification_failures = {}
+        w._verification_pool = Mock()
+        w._closing = False
+        w._waiting_lan = False
+        w.bridge = Mock()
+        w.receive_details = Mock()
+        w.receive_details.isVisible.return_value = False
         w.scan_pending = False
         w.radio_ready = True
         w.selected_endpoint = {"name": "Laptop", "port": 63151, "device_id": "peer", "public_key": "key"}
@@ -152,6 +301,7 @@ class WorkflowTests(unittest.TestCase):
         cable.physical_ethernet = True
         self.window.lan_peers = {"peer": wifi}
         self.window.discovery = Mock()
+        self.window.discovery.generation = 0
         self.window.discovery.routes_for.return_value = [wifi, cable]
         self.window.store.rank_endpoints.side_effect = lambda _id, endpoints: endpoints
         self.window.workflow_active = False
@@ -161,7 +311,11 @@ class WorkflowTests(unittest.TestCase):
         item.data.return_value = "lan:peer"
 
         with patch.object(app, "rank_lan_routes", side_effect=lambda routes: [cable, wifi]):
+            self.window._verified_routes = {"peer": {(cable.host, cable.port): (cable, time.monotonic())}}
             self.window.device_clicked(item)
+            self.window.handle_peer_verification({"preflight": True, "generation": 0,
+                                                  "attempt_id": self.window.attempt_id,
+                                                  "route": cable, "verified": True})
 
         self.window.network.send_files.assert_called_once_with(
             cable, ["file"], expected_public_key="key", local_address="169.254.10.2"
@@ -174,17 +328,23 @@ class WorkflowTests(unittest.TestCase):
         fresh.local_interface = "169.254.37.44"
         self.window.lan_peers = {"peer": peer}
         self.window.discovery = Mock()
+        self.window.discovery.generation = 0
         self.window.discovery.routes_for.return_value = [peer]
         self.window.store.rank_endpoints.side_effect = lambda _id, endpoints: endpoints
         self.window.workflow_active = False
         self.window.set_transfer_transport = Mock()
         item = Mock()
         item.data.return_value = "lan:peer"
-        with patch.object(app, "rank_lan_routes", side_effect=[[], [fresh]]):
+        self.window._current_lan_routes = Mock(side_effect=[[], [fresh]])
+        with patch.object(app, "rank_lan_routes", side_effect=lambda routes: routes):
             self.window.device_clicked(item)
             self.window.network.send_files.assert_not_called()
             self.assertTrue(self.window._waiting_lan)
             self.window.retry_waiting_transfer()
+            self.window.discovery.routes_for.return_value = [fresh]
+            self.window.handle_peer_verification({"preflight": True, "generation": 0,
+                                                  "attempt_id": self.window.attempt_id,
+                                                  "route": fresh, "verified": True})
         self.window.network.send_files.assert_called_once_with(
             fresh, ["file"], expected_public_key="key", local_address="169.254.37.44")
         self.assertFalse(self.window._waiting_lan)
@@ -201,11 +361,28 @@ class WorkflowTests(unittest.TestCase):
         self.window.set_transfer_transport = Mock()
         item = Mock()
         item.data.return_value = "lan:peer"
+        self.window._current_lan_routes = Mock(return_value=[])
         with patch.object(app, "rank_lan_routes", return_value=[]):
             self.window.device_clicked(item)
         self.window.radio.connect_wifi_direct.assert_called_once()
         self.window.network.send_files.assert_not_called()
         self.assertFalse(getattr(self.window, "_waiting_lan", False))
+
+    def test_radio_advertisement_is_candidate_not_online(self):
+        self.window.devices = Mock()
+        self.window.device_instruction = Mock()
+        self.window._add_device_section = Mock()
+        self.window._add_empty_device_row = Mock()
+        self.window._add_device_row = Mock()
+        self.window.store.peers.return_value = []
+        self.window.radio_peers = {"endpoint": {"device_id": "peer", "name": "Peer"}}
+        self.window.refresh_nearby_devices = app.MainWindow.refresh_nearby_devices.__get__(self.window)
+        self.window.refresh_nearby_devices()
+        rows = [call.args[0] for call in self.window._add_device_row.call_args_list]
+        self.assertEqual(len(rows), 1)
+        self.assertFalse(rows[0]["online"])
+        self.assertTrue(rows[0]["candidate"])
+        self.window._add_device_section.assert_any_call("Wi-Fi Direct candidates")
 
     def test_waiting_transfer_can_be_cancelled(self):
         self.window._waiting_lan = True
@@ -234,12 +411,12 @@ class WorkflowTests(unittest.TestCase):
                                          "supports_wifi_direct": False,
                                          "lan_routes": [first, second], "lan_route_index": 0}
         self.window.finish_transfer = Mock()
+        self.window._start_transfer_preflight = Mock()
         failure = SimpleNamespace(succeeded=False, may_fallback=True, cancelled=False)
         self.window.finish_transfer_result(failure)
-        self.window.network.send_files.assert_called_once_with(
-            second, ["file"], expected_public_key="key", local_address="169.254.52.43")
+        self.window._start_transfer_preflight.assert_called_once_with(second)
         self.window.finish_transfer_result(failure)
-        self.window.network.send_files.assert_called_once()
+        self.window.network.send_files.assert_not_called()
         self.window.finish_transfer.assert_called_once_with(False)
 
     def test_fallback_recalculates_route_after_network_change(self):
@@ -248,13 +425,13 @@ class WorkflowTests(unittest.TestCase):
         fresh.local_interface = "169.254.37.44"
         self.window.discovery = Mock()
         self.window._current_lan_routes = Mock(return_value=[fresh])
+        self.window._start_transfer_preflight = Mock()
         self.window.selected_endpoint = {"route": "lan", "device_id": "peer", "name": "Peer",
                                          "lan_routes": [old], "lan_route_index": 0,
                                          "lan_attempted": {(old.host, old.port)}}
         failure = SimpleNamespace(succeeded=False, may_fallback=True, cancelled=False)
         self.window.finish_transfer_result(failure)
-        self.window.network.send_files.assert_called_once_with(
-            fresh, ["file"], expected_public_key="key", local_address="169.254.37.44")
+        self.window._start_transfer_preflight.assert_called_once_with(fresh)
         self.assertEqual(self.window._current_lan_routes.call_count, 1)
 
     def test_accepted_offer_failure_does_not_try_another_endpoint(self):
@@ -299,6 +476,15 @@ class WorkflowTests(unittest.TestCase):
         self.window.update_progress(progress)
         self.window.receive_file_label.setText.assert_called_with("Sending large-test.bin  ·  File 1 of 1")
         self.assertIn("8", self.window.receive_rate_label.setText.call_args.args[0])
+
+    def test_live_progress_waits_for_integrity_before_100_percent(self):
+        progress = SimpleNamespace(percent=100, direction="send", current_file="notes.txt",
+                                   file_index=1, total_files=1, files_completed=1,
+                                   bytes_transferred=100, total_bytes=100,
+                                   bytes_per_second=50, eta_seconds=0)
+        self.window.update_progress(progress)
+        self.window.progress.setValue.assert_called_with(99)
+        self.assertIn("99%", self.window.receive_summary_label.setText.call_args.args[0])
 
     def test_offline_trusted_device_can_be_revoked(self):
         item = Mock()
@@ -406,7 +592,9 @@ class WorkflowTests(unittest.TestCase):
         self.window.receiving = True
         self.window.reset_workflow = Mock()
         completion = SimpleNamespace(
-            file_count=2,
+            file_count=2, files=("one.txt", "two.txt"), total_bytes=12,
+            received_bytes=12, status="completed", elapsed_seconds=4.0,
+            stream_seconds=2.0, method=None,
             sender_name="Office Laptop",
             destination=r"C:\Users\User\Downloads\Local Secure Share\Office Laptop",
         )
@@ -414,12 +602,11 @@ class WorkflowTests(unittest.TestCase):
         app.MainWindow.finish_receive(self.window, completion)
 
         self.window.reset_workflow.assert_called_once_with(reset_link=False)
-        self.window.status.setText.assert_called_once_with(
-            "Received 2 files from Office Laptop. Saved to "
-            r"C:\Users\User\Downloads\Local Secure Share\Office Laptop."
-        )
+        self.window.status.setText.assert_called_with("Completed: 2 files from Office Laptop")
+        self.window.final_state_label.setText.assert_called_with("Completed · Integrity verified")
+        self.window.open_folder_button.setVisible.assert_called_with(True)
 
-    def test_successful_send_shows_file_and_elapsed_time(self):
+    def test_successful_send_keeps_details_without_popup(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "report.pdf"
             path.write_bytes(b"content")
@@ -431,14 +618,17 @@ class WorkflowTests(unittest.TestCase):
 
             with patch.object(app.time, "monotonic", return_value=14.2):
                 app.MainWindow.finish_transfer_result(
-                    self.window, SimpleNamespace(succeeded=True)
+                    self.window, SimpleNamespace(succeeded=True, files=("report.pdf",),
+                                                 total_bytes=7, transferred_bytes=7,
+                                                 elapsed_seconds=4.2, stream_seconds=2.0,
+                                                 method=None)
                 )
 
-        app.QMessageBox.information.assert_called_once_with(
-            self.window,
-            "Files sent",
-            "report.pdf (7 B) sent to Office Laptop in 4 seconds.",
-        )
+        app.QMessageBox.information.assert_not_called()
+        self.window.progress.setValue.assert_called_with(100)
+        self.window.receive_rate_label.setText.assert_called_with("Average 4 B/s  ·  Duration 4 seconds")
+        self.window.final_state_label.setText.assert_called_with("Completed · Integrity verified")
+        self.window.dismiss_button.show.assert_called_once_with()
         self.window.finish_transfer.assert_called_once_with(True)
 
     def test_failed_send_does_not_show_success_popup(self):
@@ -449,7 +639,66 @@ class WorkflowTests(unittest.TestCase):
         app.MainWindow.finish_transfer_result(self.window, result)
 
         app.QMessageBox.information.assert_not_called()
+        self.window.final_state_label.setText.assert_called_with("Cancelled")
         self.window.finish_transfer.assert_called_once_with(False)
+
+    def test_declined_send_keeps_zero_progress_and_reason(self):
+        self.window.finish_transfer = Mock()
+        self.window.set_transfer_transport = Mock()
+        result = SimpleNamespace(succeeded=False, cancelled=False, may_fallback=False,
+                                 phase="receiver_approval", message="Transfer declined",
+                                 files=("notes.txt",), total_bytes=100,
+                                 transferred_bytes=0, elapsed_seconds=3.0,
+                                 stream_seconds=None, method="LAN")
+        self.window.finish_transfer_result(result)
+        self.window.final_state_label.setText.assert_called_with("Declined · Transfer declined")
+        self.window.progress.setValue.assert_called_with(0)
+        self.window.finish_transfer.assert_called_once_with(False)
+
+    def test_failed_verification_never_leaves_progress_at_100(self):
+        self.window.finish_transfer = Mock()
+        self.window.set_transfer_transport = Mock()
+        result = SimpleNamespace(succeeded=False, cancelled=False, may_fallback=False,
+                                 phase="receiver_verification", message="File integrity verification failed",
+                                 files=("notes.txt",), total_bytes=100,
+                                 transferred_bytes=100, elapsed_seconds=5.0,
+                                 stream_seconds=2.0, method="Ethernet")
+        self.window.finish_transfer_result(result)
+        self.window.progress.setValue.assert_called_with(99)
+        self.window.receive_summary_label.setText.assert_called_with("100 B of 100 B transferred  ·  99%")
+        self.window.final_state_label.setText.assert_called_with(
+            "Failed · File integrity verification failed")
+
+    def test_receiver_decline_keeps_inline_result(self):
+        self.window.receiving = True
+        self.window.reset_workflow = Mock()
+        self.window.set_transfer_transport = Mock()
+        completion = SimpleNamespace(status="declined", reason="Transfer declined",
+                                     sender_name="Peer", files=("notes.txt",),
+                                     total_bytes=100, received_bytes=0,
+                                     elapsed_seconds=2.0, stream_seconds=None,
+                                     method="LAN", destination="")
+        self.window.finish_receive(completion)
+        self.window.final_state_label.setText.assert_called_with("Declined · Transfer declined")
+        self.window.progress.setValue.assert_called_with(0)
+        self.window.open_folder_button.setVisible.assert_called_with(False)
+
+    def test_workflow_reset_keeps_last_transfer_details(self):
+        self.window.file_list = Mock()
+        self.window.set_transfer_transport = Mock()
+        self.window.reset_transfer_details = Mock()
+        self.window.set_busy = Mock()
+        self.window.refresh_nearby_devices = Mock()
+        self.window.reset_workflow(reset_link=False)
+        self.window.reset_transfer_details.assert_not_called()
+        self.window.set_transfer_transport.assert_not_called()
+        self.window.set_busy.assert_called_with(False)
+
+    def test_open_folder_uses_completed_receive_destination(self):
+        self.window._final_folder = r"C:\Users\User\Downloads"
+        self.window.open_final_folder()
+        app.QUrl.fromLocalFile.assert_called_with(self.window._final_folder)
+        app.QDesktopServices.openUrl.assert_called_once()
 
     def test_refresh_animation_restores_button(self):
         self.window.refresh_in_progress = True

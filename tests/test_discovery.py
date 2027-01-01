@@ -12,6 +12,11 @@ from secure_share.protocol import SERVICE_TYPE
 
 
 class DiscoveryTests(unittest.TestCase):
+    def test_stabilization_window_is_configurable_and_bounded(self):
+        with patch.dict(discovery.os.environ, {"LOCALDROP_NETWORK_STABILIZE_SECONDS": "1.5"}):
+            self.assertEqual(discovery.stabilization_seconds(), 1.5)
+        with patch.dict(discovery.os.environ, {"LOCALDROP_NETWORK_STABILIZE_SECONDS": "60"}):
+            self.assertEqual(discovery.stabilization_seconds(), 10.0)
     def test_startup_without_connected_address_does_not_advertise_stale_address(self):
         with patch.object(discovery, "adapter_states", return_value=[]):
             self.assertEqual(discovery._ipv4_addresses(), [socket.inet_aton("127.0.0.1")])
@@ -135,6 +140,7 @@ class DiscoveryTests(unittest.TestCase):
             discovery, "_ipv4_addresses", return_value=[socket.inet_aton("169.254.1.2")]
         ), patch.object(owner, "log_interfaces"):
             self.assertFalse(owner.poll_network_change(now=1))
+            self.assertEqual(owner.generation, 1)
             self.assertFalse(owner.poll_network_change(now=2))
             self.assertTrue(owner.poll_network_change(now=4))
         old_browser.cancel.assert_called_once()
@@ -148,6 +154,17 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(owner.generation, 1)
         owner.close()
         zeroconf.return_value.close.assert_called_once()
+
+    def test_old_service_callback_is_ignored_after_transition_starts(self):
+        owner = object.__new__(Discovery)
+        owner.lock = threading.Lock()
+        owner.peers = {}
+        owner.generation = 1
+        owner.on_change = Mock()
+        peer = DiscoveredPeer("service", "169.254.52.43", 43123, "peer", "Peer")
+        owner._update_service("service", [peer], generation=0)
+        self.assertEqual(owner.peers, {})
+        owner.on_change.assert_not_called()
 
     def test_waits_for_ipv4_but_restarts_after_bounded_timeout(self):
         owner = object.__new__(Discovery)
@@ -227,7 +244,7 @@ class DiscoveryTests(unittest.TestCase):
             self.assertFalse(owner.poll_network_change(now=3))
             self.assertTrue(owner.poll_network_change(now=5))
         zeroconf.assert_called_once()
-        self.assertEqual(owner.on_change.call_count, 2)
+        self.assertEqual(owner.on_change.call_count, 3)
 
     def test_reverted_change_clears_transition_without_restart(self):
         owner = object.__new__(Discovery)
@@ -237,6 +254,8 @@ class DiscoveryTests(unittest.TestCase):
         owner.network_signature = Mock(side_effect=[("new",), ("old",)])
         owner.lock = threading.Lock()
         owner.peers = {}
+        owner.listener = Mock()
+        owner.generation = 0
         owner.on_change = Mock()
         owner.log_interfaces = Mock()
         with patch.object(discovery, "adapter_states", return_value=[]):

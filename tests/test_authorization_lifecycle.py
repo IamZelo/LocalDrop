@@ -147,6 +147,41 @@ class AuthorizationLifecycleTests(unittest.TestCase):
         raw.close.assert_called_once()
         self.manager._receive_files.assert_not_called()
 
+    def test_readiness_probe_is_authorized_without_transfer_approval_or_history(self):
+        self._prepare_receiver()
+        self.manager.store = Mock()
+        self.manager.sync_lan_routes([self.route])
+        raw = Mock()
+        raw.getsockname.return_value = ("169.254.37.44", 43123)
+        nonce = "a" * 32
+        with patch.object(network, "recv_frame", return_value=("json", {
+            "type": "readiness_probe", "nonce": nonce,
+        })), patch.object(network, "send_control") as send_control:
+            self.manager._handle_client(raw, (self.route.host, 52000))
+        send_control.assert_called_once_with(self.manager._server_context.wrap_socket.return_value,
+                                             {"type": "readiness_ack", "nonce": nonce})
+        self.manager._receive_files.assert_not_called()
+        self.manager.callbacks.accept_transfer.assert_not_called()
+        self.manager.callbacks.route_started.assert_not_called()
+        self.manager.callbacks.receive_finished.assert_not_called()
+        self.manager.store.record_transfer.assert_not_called()
+
+    def test_readiness_probe_does_not_take_active_receive_lock(self):
+        self._prepare_receiver()
+        self.manager.sync_lan_routes([self.route])
+        raw = Mock()
+        raw.getsockname.return_value = ("169.254.37.44", 43123)
+        self.manager._receive_lock.acquire()
+        try:
+            with patch.object(network, "recv_frame", return_value=("json", {
+                "type": "readiness_probe", "nonce": "b" * 32,
+            })), patch.object(network, "send_control") as send_control:
+                self.manager._handle_client(raw, (self.route.host, 52000))
+            send_control.assert_called_once()
+            self.assertTrue(self.manager._receive_lock.locked())
+        finally:
+            self.manager._receive_lock.release()
+
     def test_authorization_logs_removal_reason_and_expiry(self):
         with self.assertLogs("secure_share.network", level="DEBUG") as logs:
             self.manager.sync_lan_routes([self.route], now=10)
